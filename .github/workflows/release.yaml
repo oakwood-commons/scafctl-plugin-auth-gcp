@@ -4,148 +4,15 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
-  packages: write
-  id-token: write
+permissions: {}
 
 jobs:
-  test:
-    name: Verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: go test -race ./...
-
   release:
-    name: Release
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: goreleaser/goreleaser-action@v7
-        with:
-          version: "~> v2"
-          args: release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish-catalog:
-    outputs:
-      image_ref: ${{ steps.push.outputs.image_ref }}
-    name: Publish Catalog Artifact
-    needs: release
-    runs-on: ubuntu-latest
+    uses: oakwood-commons/.github/.github/workflows/plugin-release.yml@v1
     permissions:
-      contents: read
+      contents: write
       packages: write
-    steps:
-      - name: Install scafctl
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TMP_DIR="$(mktemp -d)"
-          gh release download --repo oakwood-commons/scafctl \
-            --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
-            --dir "${TMP_DIR}"
-          tar xzf "${TMP_DIR}"/scafctl_*_Linux_x86_64.tar.gz -C "${TMP_DIR}"
-          sudo mv "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
-          rm -rf "${TMP_DIR}"
-
-      - name: Install crane
-        uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
-
-      - name: Login to GitHub Container Registry
-        run: |
-          mkdir -p ~/.docker
-          echo '{"auths":{"ghcr.io":{"auth":"'"$(echo -n "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" | base64 -w 0)"'"}}}' > ~/.docker/config.json
-
-      - name: Download release archives
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          mkdir -p dist
-          gh release download "${TAG}" --repo "${{ github.repository }}" --dir dist
-
-      - name: Extract binaries from archives
-        run: |
-          BINARY="scafctl-plugin-auth-gcp"
-          cd dist
-
-          for platform in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
-            archive="${BINARY}_${platform}.tar.gz"
-            if [ -f "${archive}" ]; then
-              mkdir -p "tmp_${platform}"
-              tar xzf "${archive}" -C "tmp_${platform}"
-              mv "tmp_${platform}/${BINARY}" "${BINARY}-${platform//_/-}"
-              rm -rf "tmp_${platform}"
-            fi
-          done
-
-          archive="${BINARY}_windows_amd64.zip"
-          if [ -f "${archive}" ]; then
-            mkdir -p tmp_windows_amd64
-            unzip -o "${archive}" -d tmp_windows_amd64
-            mv "tmp_windows_amd64/${BINARY}.exe" "${BINARY}-windows-amd64.exe"
-            rm -rf tmp_windows_amd64
-          fi
-
-      - name: Build and push catalog artifact
-        id: push
-        run: |
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          BINARY="scafctl-plugin-auth-gcp"
-          NAME="gcp"
-          CATALOG="ghcr.io/oakwood-commons"
-          IMAGE="${CATALOG}/auth-handlers/${NAME}"
-
-          scafctl build plugin \
-            --force \
-            --name "${NAME}" \
-            --kind "auth-handler" \
-            --version "${VERSION}" \
-            --platform "linux/amd64=dist/${BINARY}-linux-amd64" \
-            --platform "linux/arm64=dist/${BINARY}-linux-arm64" \
-            --platform "darwin/amd64=dist/${BINARY}-darwin-amd64" \
-            --platform "darwin/arm64=dist/${BINARY}-darwin-arm64" \
-            --platform "windows/amd64=dist/${BINARY}-windows-amd64.exe"
-
-          scafctl catalog push auth-handler \
-            "${NAME}@${VERSION}" \
-            --catalog "oci://${CATALOG}" \
-            --force
-
-          # Resolve the pushed manifest digest for cosign signing
-          DIGEST=$(crane digest "${IMAGE}:${VERSION}")
-          echo "image_ref=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
-
-      - name: Refresh catalog index
-        run: |
-          CATALOG="ghcr.io/oakwood-commons"
-          mkdir -p ~/.docker
-          echo -n '{"auths":{"ghcr.io":{"auth":"'"$(echo -n "${{ github.actor }}:${{ secrets.CATALOG_PUSH_TOKEN }}" | base64 -w 0)"'"}}}' > ~/.docker/config.json
-          scafctl catalog index push --catalog "oci://${CATALOG}"
-
-  sign:
-    name: Sign OCI Artifact
-    needs: publish-catalog
-    if: needs.publish-catalog.outputs.image_ref != ''
-    permissions:
       id-token: write
-      packages: write
-    uses: oakwood-commons/scafctl/.github/workflows/sign-plugin.yml@sign-plugin/v1
     with:
-      image-ref: ${{ needs.publish-catalog.outputs.image_ref }}
+      plugin_name: gcp
+      plugin_kind: auth-handler

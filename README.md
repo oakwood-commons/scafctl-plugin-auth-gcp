@@ -21,7 +21,7 @@ Service account impersonation (`impersonateServiceAccount`) can be combined with
 
 Configure `auth.gcp` in your scafctl `config.yaml`:
 
-```yaml
+~~~yaml
 auth:
   gcp:
     clientId: "YOUR_OAUTH_CLIENT_ID.apps.googleusercontent.com"
@@ -40,7 +40,7 @@ auth:
         serviceAccountKeyFile: /path/to/work-sa.json
       personal:
         project: personal-gcp-project
-```
+~~~
 
 Keys under `auth.gcp` (and `auth.gcp.profiles.<name>`):
 
@@ -82,29 +82,28 @@ This plugin uses the following names across different surfaces:
 | Repository | `scafctl-plugin-auth-gcp` |
 | Go module | `github.com/oakwood-commons/scafctl-plugin-auth-gcp` |
 | Binary | `scafctl-plugin-auth-gcp` |
-| Provider name | `gcp` |
+| Handler name | `gcp` |
 | Catalog artifact | `gcp` |
 
-The **provider name** is what users reference in solutions (`provider: gcp`).
-It comes from the RPC contract (`GetProviders` / `GetProviderDescriptor`), not from
-the binary filename.
+The **handler name** is what users reference in solutions (`authProvider: gcp`).
+It comes from the RPC contract (`GetAuthHandlers`), not from the binary filename.
 
 ## Installation
 
-```bash
-# Build from source
-task build
+~~~bash
+# Build from source using scafctl actions.yaml
+scafctl run action build
 
 # Or download from releases
-gh release download --repo github.com/oakwood-commons/scafctl-plugin-auth-gcp
-```
+gh release download --repo oakwood-commons/scafctl-plugin-auth-gcp
+~~~
 
 ## Usage
 
 Register this plugin in your scafctl configuration, then use
 the **gcp** auth handler:
 
-```bash
+~~~bash
 # Interactive browser login (default)
 scafctl auth login gcp
 
@@ -119,7 +118,7 @@ scafctl auth login gcp --flow interactive --callback-port 8400
 
 # Authenticate explicitly using existing gcloud application default credentials
 scafctl auth login gcp --flow gcloud-adc
-```
+~~~
 
 ### Interactive OAuth Callback Pages
 
@@ -129,75 +128,86 @@ During `interactive` browser login, the localhost callback server uses deferred 
 - **HTTP `503 Service Unavailable`** (`FailureHTML`): rendered when post-callback token exchange, claims validation, context cancellation, or credential storage fails, without clobbering any previously authenticated session.
 - **HTTP `400 Bad Request` / `403 Forbidden`** (`FailureHTML`): rendered on direct OAuth authorization errors or mismatched OAuth `state` parameters.
 
-Once authenticated, reference it in HTTP requests:
+Once authenticated, reference the handler in HTTP requests (see [examples/solution.yaml](examples/solution.yaml)):
 
-```yaml
+~~~yaml
 resolvers:
-  data:
+  projects:
     resolve:
       with:
         - provider: http
           inputs:
-            url: https://api.example.com/data
-            auth: gcp
-```
+            url: https://cloudresourcemanager.googleapis.com/v3/projects:search
+            authProvider: gcp
+            scope: https://www.googleapis.com/auth/cloud-platform.read-only
+~~~
 
 ## Development
 
-```bash
-# Run tests
-task test
+Tasks are defined in [actions.yaml](actions.yaml) and executed with `scafctl`:
 
-# Run tests with race detector
-task test:race
+~~~bash
+# Run tests (with race detector)
+scafctl run action test
+
+# Run tests with coverage
+scafctl run action test-cover
+
+# Check formatting (gofmt -s)
+scafctl run action format-check
+
+# Run benchmarks
+scafctl run action bench
 
 # Run linter
-task lint
+scafctl run action lint
 
-# Build
-task build
+# Build plugin binary
+scafctl run action build
 
-# Full CI pipeline (lint + test + build)
-task ci
-```
+# Full local CI pipeline (format-check, lint, test, build)
+scafctl run action ci
+~~~
+
+Validate solution definitions after editing `actions.yaml` or `examples/solution.yaml`:
+
+~~~bash
+scafctl validate -f actions.yaml
+scafctl validate -f examples/solution.yaml
+~~~
 
 ## Release
 
 ### Publishing to a catalog
 
-A tagged release should publish both the provider artifact and refresh the
-catalog index:
+A tagged release publishes both the multi-platform plugin OCI artifact and
+refreshes the shared catalog index:
 
-```bash
-# Publish the provider artifact
-scafctl catalog push gcp --version v1.0.0
+~~~bash
+# Publish the plugin artifact
+scafctl catalog push auth-handler gcp@1.0.0 --catalog oci://ghcr.io/<REGISTRY_OWNER>
 
-# Refresh the catalog index so the provider is discoverable
+# Refresh the catalog index so the plugin is discoverable
 scafctl catalog index push --catalog oci://ghcr.io/<REGISTRY_OWNER>
-```
+~~~
 
 Both steps are required. Publishing the artifact alone does not make the
-provider appear in catalog listings.
+plugin appear in catalog listings.
 
 ### CI release workflow
 
-The release workflow uses `GITHUB_TOKEN` (automatically provided) for both
-GitHub Release creation and OCI pushes to ghcr.io. The job's `packages: write`
-permission grants the token registry access.
+`.github/workflows/release.yaml` delegates to the shared
+`oakwood-commons/.github/.github/workflows/plugin-release.yml@v1` workflow on
+`v*` tags. It verifies tests, builds six platform archives with GoReleaser v2,
+generates archive SBOMs, signs release checksums and OCI artifacts with keyless
+Cosign, pushes the catalog artifact, and refreshes the shared catalog index.
 
-### Required secrets
+### Required permissions
 
-| Secret | Scopes | Purpose |
-|--------|--------|---------|
-| `GITHUB_TOKEN` | Default + `packages: write` | Build, test, create release, push OCI artifacts |
-
-No additional secrets are required.
-
-### Token strategy
-
-For official providers, use a machine account or GitHub App for the publishing
-token rather than a personal account. This avoids tying release capability to
-an individual developer.
+No static publishing PAT is required. The release workflow uses the job-scoped
+`GITHUB_TOKEN` with `contents: write`, `packages: write`, and `id-token: write`
+(relying on the repository's Actions write grant on the shared catalog-index
+package).
 
 ## Contributing
 

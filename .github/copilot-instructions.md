@@ -31,6 +31,7 @@ When this repository is a provider plugin, keep the provider contract coherent a
 
 - `GetProviderDescriptor` defines the public contract: name, description, capabilities, schema, and output schemas.
 - `OutputSchemas` must include an entry for every declared capability. Missing output schemas cause host registration failure (reported as `provider not found`).
+- SDK v0.11.0+ enforces required output fields per capability: `action`/`state`/`kubeconfig` need `success` (boolean); `validation` needs `valid` (boolean) and `errors` (array); `authentication` needs `authenticated` (boolean) and `token` (string); `from`/`transform` have none.
 - `ExecuteProvider` implements that contract and should reject unknown provider names consistently.
 - `DescribeWhatIf` should describe the same action without side effects.
 - `ConfigureProvider` should store host configuration, not perform heavy work.
@@ -70,23 +71,29 @@ Use `.github/prompts/auth-handler-review.prompt.md` when reviewing auth-handler 
 
 ## Build & Test Commands
 
+Repository tasks live in root `actions.yaml` and run via `scafctl`:
+
 ~~~bash
-task build         # Build the plugin binary
-task test          # Run tests
-task lint          # Run linter
-task lint:fix      # Run linter with auto-fix
-task release:local # Package and install locally for end-to-end testing
-task ci            # Full CI pipeline (lint + test + build)
+scafctl run action build         # Build the plugin binary
+scafctl run action test          # Run tests with -race
+scafctl run action test-cover    # Run tests with atomic coverage into cover/cover.out
+scafctl run action format-check  # Verify gofmt -s formatting
+scafctl run action lint          # Run linter
+scafctl run action lint-fix      # Run linter with auto-fix
+scafctl run action ci            # Full local CI pipeline (format-check, lint, test, build)
 ~~~
 
 ## Local Testing Workflow
 
-The most reliable way to verify a provider works end-to-end is to install it
-locally and run a sample solution through the host:
+The most reliable way to verify the plugin works end-to-end is to build and
+install it into the local catalog, then validate or run a sample solution
+through the host:
 
 ~~~bash
-task release:local VERSION=0.1.0
-scafctl run solution -f ./examples/solution.yaml
+scafctl run action build
+scafctl build plugin --force --name gcp --kind auth-handler --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-auth-gcp"
+scafctl validate -f examples/solution.yaml
+scafctl run solution -f examples/solution.yaml
 ~~~
 
 Direct `--plugin-dir` testing may not exercise the same registration path
@@ -94,17 +101,29 @@ as catalog-installed plugins.
 
 ## Release and Catalog Publishing
 
-A tagged release must publish both the provider artifact and refresh the
-catalog index. Publishing the artifact alone does not make the provider
-discoverable.
+`.github/workflows/release.yaml` delegates to the shared
+`oakwood-commons/.github/.github/workflows/plugin-release.yml@v1` workflow on
+`v*` tags. It builds all six platform archives with GoReleaser v2, generates
+archive SBOMs, signs release checksums and OCI artifacts with keyless Cosign,
+publishes the plugin artifact, and refreshes the shared catalog index.
 
-The release workflow needs two kinds of auth:
+- Authentication to `ghcr.io` uses the job-scoped `GITHUB_TOKEN` (`packages: write`) -- no static personal access token is required.
 
-1. Container registry auth for OCI push (`docker login` or equivalent).
-2. scafctl auth for catalog operations (`scafctl auth login github --flow pat --registry ghcr.io --write-registry-auth`).
+## Repository Governance
 
-Standard `docker login` is not sufficient for `scafctl catalog index push`.
-The publishing token needs `repo`, `read:packages`, and `write:packages` scopes.
+The repository follows scafctl conventions for branch protection and merges.
+
+- **Squash-only merges**: merge commits and rebase merges are disabled. The
+  GitHub UI reports "the selected merge method (merge) is not allowed" when a
+  merge commit is selected -- that is expected. Use *Squash and merge*. Do not
+  suggest enabling merge commits to work around it.
+- **Rulesets**: `main` requires a PR review, passing CI checks (`CI / DCO`,
+  `CI / Lint`, `CI / Test`, `CI / Validate`), signed commits, and linear
+  history; version tags (`v*`) are protected from deletion and force pushes.
+  Organization admins keep a bypass for force-merges.
+- **Releases are tag-driven**: push a signed `v*` tag
+  (`git tag -s vx.y.z -m "vx.y.z" && git push origin vx.y.z`) to trigger the
+  release workflow. Do not publish by pushing to `main`.
 
 ## Critical Rules
 

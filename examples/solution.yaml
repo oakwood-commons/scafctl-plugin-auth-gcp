@@ -1,0 +1,41 @@
+# Example solution exercising the gcp auth handler.
+#
+# Authenticate first, then run the solution:
+#   scafctl auth login gcp
+#   scafctl run solution -f ./examples/solution.yaml
+#
+# Note: When authenticating via the default public ADC OAuth client without
+# service-account impersonation (impersonateServiceAccount), Google Cloud APIs
+# such as Cloud Resource Manager also expect an X-Goog-User-Project quota
+# project header.
+apiVersion: scafctl.io/v1
+kind: Solution
+metadata:
+  name: gcp-example
+  version: 1.0.0
+  description: "List accessible Google Cloud projects using the gcp auth handler"
+
+bundle:
+  plugins:
+    - name: gcp
+      kind: auth-handler
+      version: ">=0.1.0"
+spec:
+  resolvers:
+    projects:
+      description: "Call the Cloud Resource Manager API authenticated by the gcp handler"
+      resolve:
+        with:
+          - provider: http
+            inputs:
+              url: https://cloudresourcemanager.googleapis.com/v3/projects:search
+              authProvider: gcp
+              scope: https://www.googleapis.com/auth/cloud-platform.read-only
+  workflow:
+    actions:
+      show:
+        description: "Display the response"
+        provider: message
+        inputs:
+          data:
+            rslvr: projects
