@@ -4,13 +4,13 @@ go 1.27.5
 
 require (
 	github.com/go-logr/logr v1.4.4
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/uuid v1.6.0
 	github.com/oakwood-commons/httpc v0.4.0
 	github.com/oakwood-commons/oauth-helpers v0.4.0
 	github.com/oakwood-commons/scafctl-plugin-sdk v0.20.0
 	github.com/stretchr/testify v1.12.1
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.86.0
 )
 
 require (
