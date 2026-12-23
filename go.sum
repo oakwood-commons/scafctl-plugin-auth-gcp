@@ -52,8 +52,8 @@ github.com/google/go-cmp v0.5.5/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/
 github.com/google/go-cmp v0.5.6/go.mod h1:v8dTdLbMG2kIc/vJvl+f65V22dbkXbowE6jgT/gNBxE=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
-github.com/google/jsonschema-go v0.4.3 h1:/DBOLZTfDow7pe2GmaJNhltueGTtDKICi8V8p+DQPd0=
-github.com/google/jsonschema-go v0.4.3/go.mod h1:r5quNTdLOYEz95Ru18zA0ydNbBuYoo9tgaYcxEYhJVE=
+github.com/google/jsonschema-go v0.4.4 h1:k03Le9wYXSzMRJZB4BoxSAKSj74rfP6iSLQpxAkRYRA=
+github.com/google/jsonschema-go v0.4.4/go.mod h1:r5quNTdLOYEz95Ru18zA0ydNbBuYoo9tgaYcxEYhJVE=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/hashicorp/go-cleanhttp v0.5.2 h1:035FKYIWjmULyFRBKPs8TBQoi0x6d9G4xc9neXJWAZQ=
@@ -96,8 +96,8 @@ github.com/oakwood-commons/httpc v0.4.0 h1:on04TqDl+A41Qpy2ZNJEKlAWlEu+OudNfMC7g
 github.com/oakwood-commons/httpc v0.4.0/go.mod h1:/b4+JOpD/Ym+L8ajYjQTAX0ltzSporVmCft9nNxPg8E=
 github.com/oakwood-commons/oauth-helpers v0.4.0 h1:bY7rfKqH8xtbtrjI+YHF5T/oLgswftf1zLyp0czOv0Q=
 github.com/oakwood-commons/oauth-helpers v0.4.0/go.mod h1:7UvBBhe+08uloTVG9U88j5acuwyPRdVRdSMSEouiZ/U=
-github.com/oakwood-commons/scafctl-plugin-sdk v0.20.0 h1:MLdfM95853vWcdeYzKl45arwkEuAtntcaEaGBs+iCDE=
-github.com/oakwood-commons/scafctl-plugin-sdk v0.20.0/go.mod h1:ZTcQWd/QncF+kw/abdcQsKw+3X8drJxZBLW0wI6ItOk=
+github.com/oakwood-commons/scafctl-plugin-sdk v0.20.1 h1:DiGPExiz9Ak8nwZjA0TV62iHOTo+qljpb0FQsy8ayDw=
+github.com/oakwood-commons/scafctl-plugin-sdk v0.20.1/go.mod h1:PcBCpWDQGXodM3jWi/krqfqu5/sXicQGB7LS0vKuAI0=
 github.com/oklog/run v1.2.0 h1:O8x3yXwah4A73hJdlrwo/2X6J62gE5qTMusH0dvz60E=
 github.com/oklog/run v1.2.0/go.mod h1:mgDbKRSwPhJfesJ4PntqFUbKQRZ50NgmZTSPlFA0YFk=
 github.com/onsi/ginkgo v1.6.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
