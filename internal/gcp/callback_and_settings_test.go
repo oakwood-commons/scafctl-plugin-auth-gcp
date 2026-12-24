@@ -959,7 +959,7 @@ func TestStatelessPerRPCSettingsAndProfiles(t *testing.T) {
 				"clientId":      prof + "-client",
 				"clientSecret":  prof + "-secret",
 				"project":       prof + "-proj",
-				"defaultScopes": []string{"openid", "email"},
+				"defaultScopes": []string{"openid", "email", "https://www.googleapis.com/auth/cloud-platform"},
 			})
 			stream, err := grpcClient.Login(context.Background(), &proto.LoginRequest{
 				HandlerName: HandlerName,

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +43,8 @@ type TokenMetadata struct {
 	Project                   string       `json:"project,omitempty"`
 	ImpersonateServiceAccount string       `json:"impersonateServiceAccount,omitempty"`
 	Scopes                    []string     `json:"scopes,omitempty"`
+	ScopesVerified            bool         `json:"scopesVerified,omitempty"`
+	CredentialFingerprint     string       `json:"credentialFingerprint,omitempty"`
 	SessionID                 string       `json:"sessionId,omitempty"`
 	RefreshTokenID            string       `json:"refreshTokenId,omitempty"`
 	RefreshTokenHash          string       `json:"refreshTokenSha256,omitempty"`
@@ -65,15 +68,21 @@ type TokenErrorResponse struct {
 	Interval         int    `json:"interval,omitempty"`
 }
 
+// currentTokenCacheVersion identifies cache entries whose scope fields follow
+// verified-grant semantics rather than pre-verification requested-scope labels.
+const currentTokenCacheVersion = 2
+
 // tokenCacheEntry is the JSON representation stored in the host secret store.
 type tokenCacheEntry struct {
-	AccessToken string    `json:"accessToken"` //nolint:gosec // Not a credential, JSON field name
-	TokenType   string    `json:"tokenType"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	Scope       string    `json:"scope,omitempty"`
-	CachedAt    time.Time `json:"cachedAt"`
-	Flow        auth.Flow `json:"flow,omitempty"`
-	SessionID   string    `json:"sessionId,omitempty"`
+	AccessToken    string    `json:"accessToken"` //nolint:gosec // Not a credential, JSON field name
+	TokenType      string    `json:"tokenType"`
+	ExpiresAt      time.Time `json:"expiresAt"`
+	Scope          string    `json:"scope,omitempty"`
+	ScopesVerified bool      `json:"scopesVerified,omitempty"`
+	CacheVersion   int       `json:"cacheVersion,omitempty"`
+	CachedAt       time.Time `json:"cachedAt"`
+	Flow           auth.Flow `json:"flow,omitempty"`
+	SessionID      string    `json:"sessionId,omitempty"`
 }
 
 // fingerprintHash produces a stable hash for cache key partitioning.
@@ -114,7 +123,7 @@ func (p *Plugin) storeCredentialsWithClaims(ctx context.Context, cfg *Config, to
 	mu.Lock()
 	defer mu.Unlock()
 
-	return p.storeCredentialsLockedWithSeedAndHook(ctx, cfg, tokenResp, flow, scopes, sessionID, clientID, preExtractedClaims, false, false, "", nil, nil)
+	return p.storeCredentialsLockedWithSeedAndHook(ctx, cfg, tokenResp, flow, scopes, len(scopes) > 0, sessionID, clientID, preExtractedClaims, false, false, "", nil, nil)
 }
 
 // storeCredentialsAndSeedToken atomically commits session credentials, clears
@@ -134,7 +143,7 @@ func (p *Plugin) storeCredentialsAndSeedTokenWithHook(ctx context.Context, cfg *
 	mu.Lock()
 	defer mu.Unlock()
 
-	return p.storeCredentialsLockedWithSeedAndHook(ctx, cfg, tokenResp, flow, scopes, sessionID, clientID, preExtractedClaims, false, true, initialCacheKey, initialToken, commitHook)
+	return p.storeCredentialsLockedWithSeedAndHook(ctx, cfg, tokenResp, flow, scopes, len(scopes) > 0, sessionID, clientID, preExtractedClaims, false, true, initialCacheKey, initialToken, commitHook)
 }
 
 // storeRotatedCredentials updates stored credentials for a refresh-token
@@ -185,7 +194,7 @@ func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, token
 	preservedCfg.Project = expectedMeta.Project
 	preservedCfg.ImpersonateServiceAccount = expectedMeta.ImpersonateServiceAccount
 
-	_, err = p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.Flow, expectedMeta.Scopes, expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
+	_, err = p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.Flow, expectedMeta.Scopes, expectedMeta.ScopesVerified, expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
 	return err
 }
 
@@ -203,6 +212,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 	tokenResp *TokenResponse,
 	flow auth.Flow,
 	scopes []string,
+	scopesVerified bool,
 	sessionID string,
 	clientID string,
 	preExtractedClaims *auth.Claims,
@@ -253,7 +263,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 	if hasInitialSeed {
 		seeded := *initialToken
 		seeded.SessionID = sessionID
-		marshaledSeed, seedMarshalErr := marshalTokenCacheEntry(&seeded)
+		marshaledSeed, seedMarshalErr := marshalTokenCacheEntryWithVerification(&seeded, scopesVerified)
 		if seedMarshalErr != nil {
 			return "", seedMarshalErr
 		}
@@ -268,6 +278,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 		Project:                   cfg.Project,
 		ImpersonateServiceAccount: cfg.ImpersonateServiceAccount,
 		Scopes:                    scopes,
+		ScopesVerified:            scopesVerified,
 		SessionID:                 sessionID,
 	}
 
@@ -557,7 +568,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 
 // storeMetadataOnly stores metadata without a refresh token (for SA/WI/metadata/gcloud_adc flows).
 func (p *Plugin) storeMetadataOnly(ctx context.Context, claims *auth.Claims, flow auth.Flow, scopes []string) error {
-	_, err := p.storeMetadataWithInitialToken(ctx, claims, flow, scopes, false, "", nil)
+	_, err := p.storeMetadataWithInitialToken(ctx, claims, flow, scopes, false, "", false, "", nil)
 	return err
 }
 
@@ -565,10 +576,17 @@ func (p *Plugin) storeMetadataOnly(ctx context.Context, claims *auth.Claims, flo
 // tokens for the profile, and seeds initialToken (stamped with the committed
 // SessionID) inside one profile write-lock critical section.
 func (p *Plugin) storeMetadataAndSeedToken(ctx context.Context, claims *auth.Claims, flow auth.Flow, scopes []string, initialCacheKey string, initialToken *auth.Token) (string, error) {
-	return p.storeMetadataWithInitialToken(ctx, claims, flow, scopes, true, initialCacheKey, initialToken)
+	return p.storeMetadataWithInitialToken(ctx, claims, flow, scopes, false, "", true, initialCacheKey, initialToken)
 }
 
-func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth.Claims, flow auth.Flow, scopes []string, clearCache bool, initialCacheKey string, initialToken *auth.Token) (string, error) {
+// storeGcloudADCMetadataAndSeedToken atomically commits gcloud_adc metadata
+// bound to credentialFingerprint and seeds initialToken with matching scope
+// verification state under the profile write lock.
+func (p *Plugin) storeGcloudADCMetadataAndSeedToken(ctx context.Context, claims *auth.Claims, scopes []string, scopesVerified bool, credentialFingerprint, initialCacheKey string, initialToken *auth.Token) (string, error) {
+	return p.storeMetadataWithInitialToken(ctx, claims, auth.FlowGcloudADC, scopes, scopesVerified, credentialFingerprint, true, initialCacheKey, initialToken)
+}
+
+func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth.Claims, flow auth.Flow, scopes []string, scopesVerified bool, credentialFingerprint string, clearCache bool, initialCacheKey string, initialToken *auth.Token) (string, error) {
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return "", fmt.Errorf("host service not available")
@@ -603,6 +621,8 @@ func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth
 		Project:                   cfg.Project,
 		ImpersonateServiceAccount: cfg.ImpersonateServiceAccount,
 		Scopes:                    scopes,
+		ScopesVerified:            scopesVerified,
+		CredentialFingerprint:     credentialFingerprint,
 		SessionID:                 sessionID,
 		NoRefreshToken:            true,
 	}
@@ -641,7 +661,7 @@ func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth
 		if initialToken != nil && initialCacheKey != "" && initialToken.AccessToken != "" {
 			seeded := *initialToken
 			seeded.SessionID = sessionID
-			if err := cacheSetWithPrefix(ctx, hostClient, prefix, initialCacheKey, &seeded); err != nil {
+			if err := cacheSetWithPrefixVerified(ctx, hostClient, prefix, initialCacheKey, &seeded, scopesVerified); err != nil {
 				lgr.V(1).Info("failed to seed initial access token", "error", err)
 			} else {
 				seededKey = prefix + initialCacheKey
@@ -775,6 +795,14 @@ func (p *Plugin) readFlowSessionID(ctx context.Context, expectedFlow auth.Flow, 
 // matches the profile's active SessionID (preventing stale mints from
 // resurrecting tokens after Logout or overwriting a replacement Login).
 func (p *Plugin) cacheTokenForSession(ctx context.Context, cacheKey string, token *auth.Token) {
+	p.cacheUserTokenForSession(ctx, cacheKey, token, false)
+}
+
+func (p *Plugin) cacheUserTokenForSession(ctx context.Context, cacheKey string, token *auth.Token, scopesVerified bool) {
+	p.cacheUserTokenWithFingerprint(ctx, cacheKey, token, scopesVerified, "")
+}
+
+func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey string, token *auth.Token, scopesVerified bool, credentialFingerprint string) {
 	if token == nil || token.AccessToken == "" {
 		return
 	}
@@ -796,9 +824,23 @@ func (p *Plugin) cacheTokenForSession(ctx context.Context, cacheKey string, toke
 		if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil || curMeta.SessionID != token.SessionID {
 			return
 		}
+	} else if credentialFingerprint != "" {
+		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
+		if err != nil {
+			return
+		}
+		if found && metaRaw != "" {
+			var curMeta TokenMetadata
+			if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil {
+				return
+			}
+			if curMeta.SessionID != "" && (curMeta.Flow != auth.FlowGcloudADC || (curMeta.CredentialFingerprint != "" && curMeta.CredentialFingerprint == credentialFingerprint)) {
+				return
+			}
+		}
 	}
 
-	if cacheSetErr := cacheSetWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey, token); cacheSetErr != nil {
+	if cacheSetErr := cacheSetWithPrefixVerified(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey, token, scopesVerified); cacheSetErr != nil {
 		logr.FromContextOrDiscard(ctx).V(1).Info("failed to cache token", "error", cacheSetErr)
 	}
 }
@@ -1042,18 +1084,23 @@ func cacheGet(ctx context.Context, hostClient *sdkplugin.HostServiceClient, cach
 }
 
 func cacheGetWithPrefix(ctx context.Context, hostClient *sdkplugin.HostServiceClient, prefix, cacheKey string) (*auth.Token, error) {
+	tok, _, _, err := cacheGetEntryWithPrefix(ctx, hostClient, prefix, cacheKey)
+	return tok, err
+}
+
+func cacheGetEntryWithPrefix(ctx context.Context, hostClient *sdkplugin.HostServiceClient, prefix, cacheKey string) (*auth.Token, bool, int, error) {
 	fullKey := prefix + cacheKey
 	value, found, err := hostClient.GetSecret(ctx, fullKey)
 	if err != nil {
-		return nil, err
+		return nil, false, 0, err
 	}
 	if !found {
-		return nil, nil
+		return nil, false, 0, nil
 	}
 
 	var entry tokenCacheEntry
 	if err := json.Unmarshal([]byte(value), &entry); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal cached token: %w", err)
+		return nil, false, 0, fmt.Errorf("failed to unmarshal cached token: %w", err)
 	}
 
 	return &auth.Token{
@@ -1064,7 +1111,7 @@ func cacheGetWithPrefix(ctx context.Context, hostClient *sdkplugin.HostServiceCl
 		CachedAt:    entry.CachedAt,
 		Flow:        entry.Flow,
 		SessionID:   entry.SessionID,
-	}, nil
+	}, entry.ScopesVerified, entry.CacheVersion, nil
 }
 
 // cacheSet stores a token in the host secret store cache for ctx's profile.
@@ -1072,15 +1119,17 @@ func cacheSet(ctx context.Context, hostClient *sdkplugin.HostServiceClient, cach
 	return cacheSetWithPrefix(ctx, hostClient, tokenPrefixFromContext(ctx), cacheKey, token)
 }
 
-func marshalTokenCacheEntry(token *auth.Token) (string, error) {
+func marshalTokenCacheEntryWithVerification(token *auth.Token, scopesVerified bool) (string, error) {
 	entry := tokenCacheEntry{
-		AccessToken: token.AccessToken,
-		TokenType:   token.TokenType,
-		ExpiresAt:   token.ExpiresAt,
-		Scope:       token.Scope,
-		CachedAt:    time.Now(),
-		Flow:        token.Flow,
-		SessionID:   token.SessionID,
+		AccessToken:    token.AccessToken,
+		TokenType:      token.TokenType,
+		ExpiresAt:      token.ExpiresAt,
+		Scope:          token.Scope,
+		ScopesVerified: scopesVerified,
+		CacheVersion:   currentTokenCacheVersion,
+		CachedAt:       time.Now(),
+		Flow:           token.Flow,
+		SessionID:      token.SessionID,
 	}
 
 	data, err := json.Marshal(entry) //nolint:gosec // intentional: caching token data in host secret store
@@ -1091,7 +1140,11 @@ func marshalTokenCacheEntry(token *auth.Token) (string, error) {
 }
 
 func cacheSetWithPrefix(ctx context.Context, hostClient *sdkplugin.HostServiceClient, prefix, cacheKey string, token *auth.Token) error {
-	raw, err := marshalTokenCacheEntry(token)
+	return cacheSetWithPrefixVerified(ctx, hostClient, prefix, cacheKey, token, false)
+}
+
+func cacheSetWithPrefixVerified(ctx context.Context, hostClient *sdkplugin.HostServiceClient, prefix, cacheKey string, token *auth.Token, scopesVerified bool) error {
+	raw, err := marshalTokenCacheEntryWithVerification(token, scopesVerified)
 	if err != nil {
 		return err
 	}
@@ -1216,17 +1269,409 @@ var googleScopeAliases = map[string]string{
 	"profile": "https://www.googleapis.com/auth/userinfo.profile",
 }
 
+const (
+	scopeCloudPlatform         = "https://www.googleapis.com/auth/cloud-platform"
+	scopeCloudPlatformReadOnly = "https://www.googleapis.com/auth/cloud-platform.read-only"
+)
+
+// googleInternalNonRequestableScopes lists internal scope URIs that Google's
+// token endpoint may include in responses (such as RAPT reauth markers) that
+// cannot be passed back on an authorization request URL.
+var googleInternalNonRequestableScopes = map[string]struct{}{
+	"https://www.googleapis.com/auth/accounts.reauth": {},
+	"https://accounts.google.com/o/oauth2/revoke":     {},
+}
+
+// canonicalizeGoogleScope maps short OpenID Connect scope aliases ("email",
+// "profile") to their canonical Google OAuth URLs so short and canonical forms
+// compare equal in both directions.
+func canonicalizeGoogleScope(scope string) string {
+	if canonical, ok := googleScopeAliases[scope]; ok {
+		return canonical
+	}
+	return scope
+}
+
+// preferredCLIRequestScope maps canonical Google userinfo URLs back to their
+// concise OIDC aliases for human-facing CLI login remediation hints.
+func preferredCLIRequestScope(scope string) string {
+	switch scope {
+	case "https://www.googleapis.com/auth/userinfo.email":
+		return "email"
+	case "https://www.googleapis.com/auth/userinfo.profile":
+		return "profile"
+	default:
+		return scope
+	}
+}
+
+// isScopeSatisfied reports whether canonicalized requested scope canon is
+// satisfied by grantedSet, accounting for Google Cloud's one-way superset rule
+// where full cloud-platform access covers cloud-platform.read-only (never the reverse).
+func isScopeSatisfied(canon string, grantedSet map[string]struct{}) bool {
+	if _, ok := grantedSet[canon]; ok {
+		return true
+	}
+	if canon == scopeCloudPlatformReadOnly {
+		_, ok := grantedSet[scopeCloudPlatform]
+		return ok
+	}
+	return false
+}
+
+// isValidOAuthScopeToken reports whether tok satisfies RFC 6749 Section 3.3
+// scope-token syntax (non-empty printable ASCII 0x21..0x7e excluding '"' and '\\').
+func isValidOAuthScopeToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		b := tok[i]
+		if b < 0x21 || b > 0x7e || b == '"' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// splitASCIIScopeEntry splits a single scope string on horizontal ASCII
+// whitespace (' ' and '\t') while preserving exact token bytes without length
+// truncation or control-character stripping.
+func splitASCIIScopeEntry(entry string) []string {
+	var out []string
+	start := -1
+	for i := 0; i < len(entry); i++ {
+		if entry[i] == ' ' || entry[i] == '\t' {
+			if start >= 0 {
+				out = append(out, entry[start:i])
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		out = append(out, entry[start:])
+	}
+	return out
+}
+
+// splitScopes splits space/tab-delimited scope entries and deduplicates exact
+// scope tokens while preserving order without mutating or truncating values.
+func splitScopes(scopes []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(scopes))
+	for _, entry := range scopes {
+		for _, tok := range splitASCIIScopeEntry(entry) {
+			if _, dup := seen[tok]; !dup {
+				seen[tok] = struct{}{}
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// parseScopeList splits and validates OAuth 2.0 scope entries, rejecting any
+// non-whitespace token that violates RFC 6749 Section 3.3 scope-token syntax.
+func parseScopeList(entries []string) ([]string, error) {
+	var out []string
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		for _, tok := range splitASCIIScopeEntry(entry) {
+			if !isValidOAuthScopeToken(tok) {
+				return nil, fmt.Errorf("malformed OAuth scope token %q", sanitizeControlChars(tok))
+			}
+			if _, dup := seen[tok]; !dup {
+				seen[tok] = struct{}{}
+				out = append(out, tok)
+			}
+		}
+	}
+	return out, nil
+}
+
+// parseScopeString splits and validates a CLI/request OAuth 2.0 scope string.
+func parseScopeString(raw string) ([]string, error) {
+	return parseScopeList([]string{raw})
+}
+
+// parseResponseScopeString validates a token-endpoint `scope` field per
+// RFC 6749 section 3.3 (`scope = scope-token *( SP scope-token )`), treating
+// only `""` as omitted and rejecting whitespace-only or improperly delimited values.
+func parseResponseScopeString(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, " ")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, tok := range parts {
+		if !isValidOAuthScopeToken(tok) {
+			return nil, fmt.Errorf("malformed OAuth scope token %q", sanitizeControlChars(tok))
+		}
+		if _, dup := seen[tok]; !dup {
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	return out, nil
+}
+
+// sanitizeScopeListForDisplay formats scope tokens strictly for human-readable
+// error output without affecting OAuth scope comparisons.
+func sanitizeScopeListForDisplay(scopes []string, sep string) string {
+	parts := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		parts = append(parts, sanitizeControlChars(s))
+	}
+	return strings.Join(parts, sep)
+}
+
+// formatQuotedScopesForDisplay formats scope values as quoted inert data.
+func formatQuotedScopesForDisplay(scopes []string) string {
+	parts := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		parts = append(parts, strconv.Quote(sanitizeControlChars(s)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// isPlainCommandToken reports whether s can be emitted unquoted as a binary or
+// profile identifier in a CLI remediation command without shell interpretation
+// or option injection.
+func isPlainCommandToken(s string) bool {
+	if s == "" || len(s) > 256 || s[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainScopeToken reports whether s can be emitted unquoted after `--scope`
+// in a CLI remediation command without shell interpretation or option injection.
+func isPlainScopeToken(s string) bool {
+	if s == "" || len(s) > 512 || s[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '.' && b != '_' && b != ':' && b != '/' && b != '+' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// missingScopes returns the requested scopes (deduplicated in request order)
+// that are not covered by grantedScopes after Google OIDC alias normalization
+// and one-way cloud-platform superset evaluation.
+func missingScopes(requestedScopes, grantedScopes []string) []string {
+	grantedSet := make(map[string]struct{}, len(grantedScopes))
+	for _, tok := range splitScopes(grantedScopes) {
+		grantedSet[canonicalizeGoogleScope(tok)] = struct{}{}
+	}
+
+	var missing []string
+	seenMissing := make(map[string]struct{})
+	for _, tok := range splitScopes(requestedScopes) {
+		canon := canonicalizeGoogleScope(tok)
+		if !isScopeSatisfied(canon, grantedSet) {
+			if _, dup := seenMissing[canon]; !dup {
+				seenMissing[canon] = struct{}{}
+				missing = append(missing, tok)
+			}
+		}
+	}
+	return missing
+}
+
+// resolveLoginGrantedScopes validates a token endpoint's granted scope string
+// against the scopes requested during login. When rawResponseScope is empty
+// (`""`), all requested scopes are treated as granted per RFC 6749 section 5.1.
+// Non-empty malformed scope values (including whitespace-only strings) and
+// partial consent responses fail closed before credentials are stored.
+func resolveLoginGrantedScopes(requestedScopes []string, rawResponseScope string) ([]string, string, error) {
+	reqTokens, err := parseScopeList(requestedScopes)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid requested scope: %w", err)
+	}
+	grantedTokens, err := parseResponseScopeString(rawResponseScope)
+	if err != nil {
+		return nil, "", fmt.Errorf("token endpoint returned malformed scope value: %w", err)
+	}
+	if len(grantedTokens) == 0 {
+		return reqTokens, strings.Join(reqTokens, " "), nil
+	}
+
+	if missing := missingScopes(reqTokens, grantedTokens); len(missing) > 0 {
+		return nil, "", fmt.Errorf(
+			"token endpoint did not grant requested scope(s): %s. "+
+				"Ensure all requested permissions were selected on the consent screen: %w",
+			sanitizeScopeListForDisplay(missing, ", "),
+			ErrInsufficientScopes,
+		)
+	}
+	return grantedTokens, strings.Join(grantedTokens, " "), nil
+}
+
+// suggestedLoginScopeTokens returns deduplicated scope values for a re-login
+// session, including baseline OIDC identity scopes (`openid`, `email`,
+// `profile`), requestable scopes already granted on the session, and missing scopes.
+func suggestedLoginScopeTokens(granted, missing []string) []string {
+	var ordered []string
+	seenCanon := make(map[string]struct{})
+	appendScope := func(raw string, preferShortAlias bool) {
+		for _, tok := range splitScopes([]string{raw}) {
+			if _, internal := googleInternalNonRequestableScopes[tok]; internal {
+				continue
+			}
+			canon := canonicalizeGoogleScope(tok)
+			if _, dup := seenCanon[canon]; dup {
+				continue
+			}
+			seenCanon[canon] = struct{}{}
+			display := tok
+			if preferShortAlias {
+				display = preferredCLIRequestScope(tok)
+			}
+			ordered = append(ordered, display)
+		}
+	}
+
+	for _, base := range []string{"openid", "email", "profile"} {
+		appendScope(base, true)
+	}
+	for _, g := range granted {
+		appendScope(g, true)
+	}
+	for _, m := range missing {
+		appendScope(m, false)
+	}
+	return ordered
+}
+
+func areSuggestedScopesPlain(granted, missing, suggested []string) bool {
+	for _, g := range splitScopes(granted) {
+		if _, internal := googleInternalNonRequestableScopes[g]; internal {
+			continue
+		}
+		if !isPlainScopeToken(g) {
+			return false
+		}
+	}
+	for _, m := range splitScopes(missing) {
+		if !isPlainScopeToken(m) {
+			return false
+		}
+	}
+	for _, s := range suggested {
+		if !isPlainScopeToken(s) {
+			return false
+		}
+	}
+	return true
+}
+
+// formatInsufficientTokenScopesError builds an actionable error instructing the
+// caller how to re-authenticate when a cached or refreshed user token does not
+// cover all requested scopes. Validation and `(granted: ...)` diagnostics
+// reflect the access token's `granted` scopes, while `sessionVerifiedScopes`
+// preserves permissions authorized on the active refresh grant in `--force`
+// re-login commands.
+func formatInsufficientTokenScopesError(ctx context.Context, binaryName string, missing, granted, sessionVerifiedScopes []string) error {
+	if binaryName == "" {
+		binaryName = "scafctl"
+	}
+	profile := auth.ProfileFromContext(ctx)
+	preserveScopes := make([]string, 0, len(granted)+len(sessionVerifiedScopes))
+	preserveScopes = append(preserveScopes, granted...)
+	preserveScopes = append(preserveScopes, sessionVerifiedScopes...)
+	suggested := suggestedLoginScopeTokens(preserveScopes, missing)
+
+	allPlain := isPlainCommandToken(binaryName) &&
+		(profile == "" || isPlainCommandToken(profile)) &&
+		areSuggestedScopesPlain(preserveScopes, missing, suggested)
+
+	if !allPlain {
+		grantedDesc := "none"
+		if len(granted) > 0 {
+			grantedDesc = formatQuotedScopesForDisplay(granted)
+		}
+		return fmt.Errorf(
+			"stored GCP credentials were not granted requested scope(s) [%s] (granted: %s): %w. "+
+				"Re-authenticate with --force and required scopes [%s]",
+			formatQuotedScopesForDisplay(missing),
+			grantedDesc,
+			ErrInsufficientScopes,
+			formatQuotedScopesForDisplay(suggested),
+		)
+	}
+
+	grantedDesc := "none"
+	if len(granted) > 0 {
+		grantedDesc = sanitizeScopeListForDisplay(granted, " ")
+	}
+
+	cmdParts := []string{binaryName, "auth", "login", HandlerName}
+	if profile != "" {
+		cmdParts = append(cmdParts, "--profile", profile)
+	}
+	cmdParts = append(cmdParts, "--force")
+	for _, s := range suggested {
+		cmdParts = append(cmdParts, "--scope", s)
+	}
+
+	return fmt.Errorf(
+		"stored GCP credentials were not granted requested scope(s): %s (granted: %s): %w. "+
+			"Re-authenticate with: %s",
+		sanitizeScopeListForDisplay(missing, ", "),
+		grantedDesc,
+		ErrInsufficientScopes,
+		strings.Join(cmdParts, " "),
+	)
+}
+
+// validateDirectUserTokenScopes verifies that a cached or refreshed user token
+// has verified granted scopes covering all requested scopes when service account
+// impersonation is not active. When impersonateServiceAccount is configured,
+// the user token serves only as a source credential for IAM Credentials
+// generateAccessToken and does not need to hold the target scope itself.
+func (p *Plugin) validateDirectUserTokenScopes(ctx context.Context, cfg *Config, requestedScope string, token *auth.Token, scopesVerified bool, sessionVerifiedScopes []string) error {
+	if cfg != nil && cfg.ImpersonateServiceAccount != "" {
+		return nil
+	}
+	if token == nil {
+		return nil
+	}
+	var granted []string
+	if scopesVerified {
+		granted = splitScopes([]string{token.Scope})
+	}
+	if missing := missingScopes([]string{requestedScope}, granted); len(missing) > 0 {
+		return formatInsufficientTokenScopesError(ctx, p.binaryName(), missing, granted, sessionVerifiedScopes)
+	}
+	return nil
+}
+
 // normalizeScope canonicalizes, de-duplicates, and sorts a space-separated scope
 // string so that equivalent sets (differing only in order, alias form, or
 // repeated entries) always produce identical output.
 func normalizeScope(scope string) string {
-	parts := strings.Fields(scope)
+	parts := splitScopes([]string{scope})
 	seen := make(map[string]struct{}, len(parts))
 	uniq := parts[:0]
 	for _, s := range parts {
-		if canonical, ok := googleScopeAliases[s]; ok {
-			s = canonical
-		}
+		s = canonicalizeGoogleScope(s)
 		if _, dup := seen[s]; !dup {
 			seen[s] = struct{}{}
 			uniq = append(uniq, s)

@@ -29,9 +29,8 @@ const (
 	// EnvCloudSDKConfig is the environment variable for custom gcloud config directory.
 	EnvCloudSDKConfig = "CLOUDSDK_CONFIG"
 
-	// defaultGcloudADCScope is the canonical scope used when caching gcloud ADC tokens
-	// on the login path (tokenResp.Scope fallback) and for the status validation probe.
-	// Using the same constant in both places maximises cache hit rate for the common case.
+	// defaultGcloudADCScope is the standard Google Cloud Platform OAuth scope
+	// typically authorized on `gcloud auth application-default login` grants.
 	defaultGcloudADCScope = "https://www.googleapis.com/auth/cloud-platform"
 )
 
@@ -158,7 +157,7 @@ func gcloudADCFingerprint(creds *GcloudADCCredentials) string {
 }
 
 // gcloudADCLogin uses existing gcloud ADC credentials to authenticate.
-func (p *Plugin) gcloudADCLogin(ctx context.Context, _ sdkplugin.LoginRequest) (*sdkplugin.LoginResponse, error) {
+func (p *Plugin) gcloudADCLogin(ctx context.Context, req sdkplugin.LoginRequest) (*sdkplugin.LoginResponse, error) {
 	lgr := logr.FromContextOrDiscard(ctx)
 	lgr.V(1).Info("attempting gcloud ADC fallback login")
 
@@ -206,6 +205,27 @@ func (p *Plugin) gcloudADCLogin(ctx context.Context, _ sdkplugin.LoginRequest) (
 		return nil, fmt.Errorf("gcloud ADC token refresh failed: token endpoint returned empty access_token")
 	}
 
+	reqScopes, reqScopeErr := parseScopeList(req.Scopes)
+	if reqScopeErr != nil {
+		return nil, fmt.Errorf("invalid requested scope: %w", reqScopeErr)
+	}
+	respScopes, respScopeErr := parseResponseScopeString(tokenResp.Scope)
+	if respScopeErr != nil {
+		return nil, fmt.Errorf("gcloud ADC token refresh failed: token endpoint returned malformed scope value: %w", respScopeErr)
+	}
+	if len(reqScopes) > 0 {
+		if len(respScopes) == 0 {
+			return nil, fmt.Errorf(
+				"gcloud ADC token response did not report granted scopes; cannot verify requested scope(s): %s: %w",
+				sanitizeScopeListForDisplay(reqScopes, ", "),
+				ErrInsufficientScopes,
+			)
+		}
+		if _, _, scopeErr := resolveLoginGrantedScopes(reqScopes, tokenResp.Scope); scopeErr != nil {
+			return nil, scopeErr
+		}
+	}
+
 	// Validate ID token when present, falling back to userinfo when IDToken is
 	// absent or omits email.
 	var claims *auth.Claims
@@ -232,14 +252,18 @@ func (p *Plugin) gcloudADCLogin(ctx context.Context, _ sdkplugin.LoginRequest) (
 		}
 	}
 
-	// Compute effective scopes from token response for metadata storage
-	scopeStr := tokenResp.Scope
-	if scopeStr == "" {
-		scopeStr = defaultGcloudADCScope
-	}
+	// Record only scopes actually reported by Google; when the ADC refresh
+	// response omits `scope`, leave granted scopes unknown rather than inferring
+	// permissions the ADC refresh grant may never have authorized.
+	grantedScopes := respScopes
+	scopesVerified := len(grantedScopes) > 0
+	scopeStr := strings.Join(grantedScopes, " ")
 
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
-	cacheKey := buildCacheKey(auth.FlowGcloudADC, gcloudADCFingerprint(creds), scopeStr)
+	adcFingerprint := gcloudADCFingerprint(creds)
+	// Use empty scope in key because gcloud_adc refresh never sends scope to
+	// Google -- one token covers all scopes authorized on the gcloud refresh grant.
+	cacheKey := buildCacheKey(auth.FlowGcloudADC, adcFingerprint, "")
 	initialToken := &auth.Token{
 		AccessToken: tokenResp.AccessToken,
 		TokenType:   tokenResp.TokenType,
@@ -248,9 +272,9 @@ func (p *Plugin) gcloudADCLogin(ctx context.Context, _ sdkplugin.LoginRequest) (
 		Flow:        auth.FlowGcloudADC,
 	}
 
-	// Store metadata (but NOT the refresh token -- we leave that in gcloud's file)
-	// and atomically seed the cached access token under ctx's profile.
-	if _, err := p.storeMetadataAndSeedToken(ctx, claims, auth.FlowGcloudADC, strings.Fields(scopeStr), cacheKey, initialToken); err != nil {
+	// Store metadata bound to adcFingerprint (leaving the refresh token in
+	// gcloud's file) and atomically seed the cached access token under ctx's profile.
+	if _, err := p.storeGcloudADCMetadataAndSeedToken(ctx, claims, grantedScopes, scopesVerified, adcFingerprint, cacheKey, initialToken); err != nil {
 		return nil, fmt.Errorf("failed to store metadata: %w", err)
 	}
 
@@ -302,20 +326,42 @@ func (p *Plugin) getGcloudADCTokenForCreds(ctx context.Context, creds *GcloudADC
 
 	fingerprint := gcloudADCFingerprint(creds)
 	prefix := p.tokenCachePrefix(ctx)
-	sessionID := p.readFlowSessionID(ctx, auth.FlowGcloudADC, "")
-	cacheKey := buildCacheKey(auth.FlowGcloudADC, fingerprint, scope)
+	var sessionID string
+	var metadataScopes []string
+	var metadataVerified bool
+	if meta, metaErr := p.loadMetadata(ctx); metaErr == nil && meta != nil && meta.Flow == auth.FlowGcloudADC && meta.CredentialFingerprint == fingerprint {
+		sessionID = meta.SessionID
+		if meta.ScopesVerified && len(meta.Scopes) > 0 {
+			metadataScopes = splitScopes(meta.Scopes)
+			metadataVerified = true
+		}
+	}
+	cacheKey := buildCacheKey(auth.FlowGcloudADC, fingerprint, "")
 
 	// Check cache first
 	if !forceRefresh {
 		if hostClient := p.hostClient(ctx); hostClient != nil {
-			cached, cacheErr := cacheGetWithPrefix(ctx, hostClient, prefix, cacheKey)
-			if cacheErr == nil && cached != nil && cached.IsValidFor(minValidFor) {
+			cached, entryVerified, entryVersion, cacheErr := cacheGetEntryWithPrefix(ctx, hostClient, prefix, cacheKey)
+			if cacheErr == nil && cached != nil && cached.IsValidFor(minValidFor) && entryVersion >= currentTokenCacheVersion {
 				if cached.SessionID == "" || sessionID == "" || cached.SessionID == sessionID {
 					if cached.Flow == "" {
 						cached.Flow = auth.FlowGcloudADC
 					}
 					if cached.SessionID == "" && sessionID != "" {
 						cached.SessionID = sessionID
+					}
+					scopesVerified := entryVerified
+					if !scopesVerified {
+						cached.Scope = ""
+						if metadataVerified {
+							cached.Scope = strings.Join(metadataScopes, " ")
+							scopesVerified = true
+						}
+					} else if len(splitScopes([]string{cached.Scope})) == 0 && metadataVerified {
+						cached.Scope = strings.Join(metadataScopes, " ")
+					}
+					if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, cached, scopesVerified, metadataScopes); scopeErr != nil {
+						return nil, scopeErr
 					}
 					lgr.V(1).Info("using cached gcloud ADC token", "scope", scope)
 					return cached, nil
@@ -351,21 +397,40 @@ func (p *Plugin) getGcloudADCTokenForCreds(ctx context.Context, creds *GcloudADC
 		return nil, fmt.Errorf("gcloud ADC token refresh failed: token endpoint returned empty access_token")
 	}
 
+	respScopes, respScopeErr := parseResponseScopeString(tokenResp.Scope)
+	if respScopeErr != nil {
+		return nil, fmt.Errorf("gcloud ADC token refresh failed: token endpoint returned malformed scope value: %w", respScopeErr)
+	}
+
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	var effectiveScope string
+	var scopesVerified bool
+	if len(respScopes) > 0 {
+		effectiveScope = strings.Join(respScopes, " ")
+		scopesVerified = true
+	} else if metadataVerified {
+		effectiveScope = strings.Join(metadataScopes, " ")
+		scopesVerified = true
+	}
+
 	token := &auth.Token{
 		AccessToken: tokenResp.AccessToken,
 		TokenType:   tokenResp.TokenType,
 		ExpiresAt:   expiresAt,
-		Scope:       scope,
+		Scope:       effectiveScope,
 		Flow:        auth.FlowGcloudADC,
 		SessionID:   sessionID,
+	}
+
+	p.cacheUserTokenWithFingerprint(ctx, cacheKey, token, scopesVerified, fingerprint)
+
+	if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, token, scopesVerified, metadataScopes); scopeErr != nil {
+		return nil, scopeErr
 	}
 
 	binaryName := p.binaryName()
 	lgr.V(1).Info("acquired token via gcloud ADC fallback",
 		"hint", fmt.Sprintf("to use %s-managed credentials run: %s auth login %s", binaryName, binaryName, HandlerName))
-
-	p.cacheTokenForSession(ctx, cacheKey, token)
 
 	return token, nil
 }
@@ -374,30 +439,35 @@ func (p *Plugin) getGcloudADCTokenForCreds(ctx context.Context, creds *GcloudADC
 // It reads from the token cache when available (no side effect), and probes the token endpoint
 // on a cache miss without persisting the result -- making it safe to call from GetStatus.
 func (p *Plugin) validateGcloudADCCredentials(ctx context.Context) error {
+	_, err := p.loadAndValidateGcloudADCCredentials(ctx)
+	return err
+}
+
+func (p *Plugin) loadAndValidateGcloudADCCredentials(ctx context.Context) (*GcloudADCCredentials, error) {
 	creds, err := LoadGcloudADCCredentials()
 	if err != nil {
 		if errors.Is(err, ErrNoGcloudADCConfigured) {
-			return ErrNotAuthenticated
+			return nil, ErrNotAuthenticated
 		}
-		return fmt.Errorf("loading gcloud ADC credentials: %w", err)
+		return nil, fmt.Errorf("loading gcloud ADC credentials: %w", err)
 	}
 
 	// Check cache first (read-only, no side effect).
 	if hostClient := p.hostClient(ctx); hostClient != nil {
-		cacheKey := buildCacheKey(auth.FlowGcloudADC, gcloudADCFingerprint(creds), defaultGcloudADCScope)
+		cacheKey := buildCacheKey(auth.FlowGcloudADC, gcloudADCFingerprint(creds), "")
 		cached, cacheErr := cacheGetWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey)
 		if cacheErr == nil && cached != nil && cached.IsValidFor(DefaultMinValidFor) {
-			return nil
+			return creds, nil
 		}
 	}
 
 	cfg, err := p.effectiveConfig(ctx)
 	if err != nil {
-		return err
+		return creds, err
 	}
 	httpClient, err := p.httpClientForConfig(ctx, cfg)
 	if err != nil {
-		return err
+		return creds, err
 	}
 
 	// No valid cached token -- probe the token endpoint without persisting the result.
@@ -409,24 +479,27 @@ func (p *Plugin) validateGcloudADCCredentials(ctx context.Context) error {
 
 	resp, err := httpClient.PostForm(ctx, tokenEndpoint, data)
 	if err != nil {
-		return fmt.Errorf("gcloud ADC token refresh failed: %w", err)
+		return creds, fmt.Errorf("gcloud ADC token refresh failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp TokenErrorResponse
 		if decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseBytes)).Decode(&errResp); decodeErr != nil || errResp.Error == "" {
-			return fmt.Errorf("gcloud ADC token refresh failed: HTTP %d %s", resp.StatusCode, sanitizeControlChars(resp.Status))
+			return creds, fmt.Errorf("gcloud ADC token refresh failed: HTTP %d %s", resp.StatusCode, sanitizeControlChars(resp.Status))
 		}
-		return formatGcloudTokenError(errResp, p.binaryName())
+		return creds, formatGcloudTokenError(errResp, p.binaryName())
 	}
 
 	var tokenResp TokenResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseBytes)).Decode(&tokenResp); err != nil {
-		return fmt.Errorf("gcloud ADC validation: unexpected token response: %w", err)
+		return creds, fmt.Errorf("gcloud ADC validation: unexpected token response: %w", err)
 	}
 	if tokenResp.AccessToken == "" {
-		return fmt.Errorf("gcloud ADC validation: token endpoint returned 200 but access_token is empty")
+		return creds, fmt.Errorf("gcloud ADC validation: token endpoint returned 200 but access_token is empty")
 	}
-	return nil
+	if _, err := parseResponseScopeString(tokenResp.Scope); err != nil {
+		return creds, fmt.Errorf("gcloud ADC validation: %w", err)
+	}
+	return creds, nil
 }
