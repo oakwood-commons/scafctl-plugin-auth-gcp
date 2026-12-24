@@ -118,20 +118,43 @@ scafctl auth login gcp --flow interactive --callback-port 8400
 
 # Authenticate explicitly using existing gcloud application default credentials
 scafctl auth login gcp --flow gcloud-adc
+
+# Request additional OAuth scopes at login (for example, Google Drive API)
+scafctl auth login gcp --force \
+  --scope openid --scope email --scope profile \
+  --scope https://www.googleapis.com/auth/cloud-platform \
+  --scope https://www.googleapis.com/auth/drive
 ~~~
+
+On `interactive` and `device_code` logins (and explicit `--scope` `gcloud_adc` logins), the handler verifies that Google's token response grants every requested scope (normalizing short OIDC `email`/`profile` aliases) and records the verified granted scopes. On direct user token requests (`impersonateServiceAccount` unset), `GetToken` verifies that the session's verified granted scopes cover all requested scopes (`https://www.googleapis.com/auth/cloud-platform` also satisfies `https://www.googleapis.com/auth/cloud-platform.read-only`), failing fast with profile-aware re-authentication guidance when a scope is missing or unverified. When `impersonateServiceAccount` is configured, the user token acts only as the IAM Credentials source token and does not need to hold the target service account's requested scope directly.
 
 ### Interactive OAuth Callback Pages
 
 During `interactive` browser login, the localhost callback server uses deferred completion (`oauth.WithDeferredCompletion`) and renders host-supplied Blueprint HTML pages (`ProviderConfig.AuthCallbackPages` passed via `ConfigureAuthHandler`) when configured, falling back to `oauth-helpers` built-in dark-mode cards with strict `Content-Security-Policy` headers otherwise:
 
-- **HTTP `200 OK`** (`SuccessHTML`): rendered only after authorization code exchange, ID token/claims verification, and credential persistence all succeed.
-- **HTTP `503 Service Unavailable`** (`FailureHTML`): rendered when post-callback token exchange, claims validation, context cancellation, or credential storage fails, without clobbering any previously authenticated session.
+- **HTTP `200 OK`** (`SuccessHTML`): rendered only after authorization code exchange, granted-scope verification, ID token/claims verification, and credential persistence all succeed.
+- **HTTP `503 Service Unavailable`** (`FailureHTML`): rendered when post-callback token exchange, granted-scope verification (partial OAuth consent), claims validation, context cancellation, or credential storage fails, without clobbering any previously authenticated session.
 - **HTTP `400 Bad Request` / `403 Forbidden`** (`FailureHTML`): rendered on direct OAuth authorization errors or mismatched OAuth `state` parameters.
 
-Once authenticated, reference the handler in HTTP requests (see [examples/solution.yaml](examples/solution.yaml)):
+Once authenticated, reference the handler in HTTP requests (see [examples/solution.yaml](examples/solution.yaml)). When using default public ADC user credentials without service-account impersonation (`impersonateServiceAccount`), Google Cloud APIs such as Cloud Resource Manager require an `X-Goog-User-Project` quota project header -- pass `-r quotaProject=my-gcp-project`, or omit it when using service-account impersonation, a service-account key, Workload Identity Federation, or GCE metadata:
 
 ~~~yaml
 resolvers:
+  quotaProject:
+    description: "Optional GCP quota project ID sent as X-Goog-User-Project"
+    type: string
+    resolve:
+      with:
+        - provider: parameter
+          inputs:
+            key: quotaProject
+            type: string
+            default: ""
+    transform:
+      with:
+        - provider: cel
+          inputs:
+            expression: "__self.trim()"
   projects:
     resolve:
       with:
@@ -140,6 +163,8 @@ resolvers:
             url: https://cloudresourcemanager.googleapis.com/v3/projects:search
             authProvider: gcp
             scope: https://www.googleapis.com/auth/cloud-platform.read-only
+            headers:
+              expr: '_.quotaProject != "" ? {"X-Goog-User-Project": _.quotaProject} : {}'
 ~~~
 
 ## Development

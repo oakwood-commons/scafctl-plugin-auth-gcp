@@ -66,9 +66,15 @@ func (p *Plugin) deviceCodeLogin(ctx context.Context, req sdkplugin.LoginRequest
 	}
 
 	// Determine scopes
-	scopes := req.Scopes
+	scopes, err := parseScopeList(req.Scopes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid requested scope: %w", err)
+	}
 	if len(scopes) == 0 {
-		scopes = cfg.DefaultScopes
+		scopes, err = parseScopeList(cfg.DefaultScopes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid default scope: %w", err)
+		}
 	}
 
 	// Determine timeout
@@ -113,6 +119,11 @@ func (p *Plugin) deviceCodeLogin(ctx context.Context, req sdkplugin.LoginRequest
 		return nil, fmt.Errorf("device code polling failed: %w", err)
 	}
 
+	grantedScopes, grantedScopeStr, err := resolveLoginGrantedScopes(scopes, tokenResp.Scope)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 4: Validate and extract claims before mutating stored credentials
 	var claims *auth.Claims
 	if tokenResp.IDToken != "" {
@@ -136,7 +147,6 @@ func (p *Plugin) deviceCodeLogin(ctx context.Context, req sdkplugin.LoginRequest
 	}
 
 	// Step 5: Atomically commit credentials and seed cached access token
-	scopeStr := strings.Join(scopes, " ")
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 	var initialCacheKey string
 	var initialToken *auth.Token
@@ -146,12 +156,12 @@ func (p *Plugin) deviceCodeLogin(ctx context.Context, req sdkplugin.LoginRequest
 			AccessToken: tokenResp.AccessToken,
 			TokenType:   tokenResp.TokenType,
 			ExpiresAt:   expiresAt,
-			Scope:       scopeStr,
+			Scope:       grantedScopeStr,
 			Flow:        auth.FlowDeviceCode,
 		}
 	}
 
-	_, err = p.storeCredentialsAndSeedToken(ctx, cfg, tokenResp, auth.FlowDeviceCode, scopes, "", clientID, claims, initialCacheKey, initialToken)
+	_, err = p.storeCredentialsAndSeedToken(ctx, cfg, tokenResp, auth.FlowDeviceCode, grantedScopes, "", clientID, claims, initialCacheKey, initialToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store credentials: %w", err)
 	}

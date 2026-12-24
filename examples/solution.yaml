@@ -1,13 +1,14 @@
 # Example solution exercising the gcp auth handler.
 #
-# Authenticate first, then run the solution:
+# Authenticate first, then run the solution. When using default public ADC user
+# credentials without service-account impersonation (impersonateServiceAccount),
+# Google Cloud APIs such as Cloud Resource Manager require a quota project ID in
+# the X-Goog-User-Project header:
 #   scafctl auth login gcp
-#   scafctl run solution -f ./examples/solution.yaml
+#   scafctl run solution -f ./examples/solution.yaml -r quotaProject=my-gcp-project
 #
-# Note: When authenticating via the default public ADC OAuth client without
-# service-account impersonation (impersonateServiceAccount), Google Cloud APIs
-# such as Cloud Resource Manager also expect an X-Goog-User-Project quota
-# project header.
+# Omit -r quotaProject=... when authenticating with service-account credentials,
+# Workload Identity Federation, GCE metadata, or service-account impersonation.
 apiVersion: scafctl.io/v1
 kind: Solution
 metadata:
@@ -22,6 +23,21 @@ bundle:
       version: ">=0.1.0"
 spec:
   resolvers:
+    quotaProject:
+      description: "Optional GCP quota project ID sent as X-Goog-User-Project"
+      type: string
+      resolve:
+        with:
+          - provider: parameter
+            inputs:
+              key: quotaProject
+              type: string
+              default: ""
+      transform:
+        with:
+          - provider: cel
+            inputs:
+              expression: "__self.trim()"
     projects:
       description: "Call the Cloud Resource Manager API authenticated by the gcp handler"
       resolve:
@@ -31,6 +47,8 @@ spec:
               url: https://cloudresourcemanager.googleapis.com/v3/projects:search
               authProvider: gcp
               scope: https://www.googleapis.com/auth/cloud-platform.read-only
+              headers:
+                expr: '_.quotaProject != "" ? {"X-Goog-User-Project": _.quotaProject} : {}'
   workflow:
     actions:
       show:

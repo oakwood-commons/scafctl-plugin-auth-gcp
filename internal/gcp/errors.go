@@ -19,4 +19,7 @@ var (
 
 	// ErrUserCancelled indicates the user cancelled the authentication.
 	ErrUserCancelled = errors.New("authentication cancelled by user")
+
+	// ErrInsufficientScopes indicates the granted OAuth scopes do not cover all requested scopes.
+	ErrInsufficientScopes = errors.New("insufficient granted scopes")
 )

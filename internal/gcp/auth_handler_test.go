@@ -226,12 +226,14 @@ func TestGetToken_CachedToken(t *testing.T) {
 	scope := "https://www.googleapis.com/auth/cloud-platform"
 	cacheKey := buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), "")
 	entry := tokenCacheEntry{
-		AccessToken: "cached-access-token",
-		TokenType:   "Bearer",
-		ExpiresAt:   time.Now().Add(1 * time.Hour),
-		Scope:       scope,
-		CachedAt:    time.Now(),
-		Flow:        auth.FlowInteractive,
+		AccessToken:    "cached-access-token",
+		TokenType:      "Bearer",
+		ExpiresAt:      time.Now().Add(1 * time.Hour),
+		Scope:          scope,
+		ScopesVerified: true,
+		CacheVersion:   currentTokenCacheVersion,
+		CachedAt:       time.Now(),
+		Flow:           auth.FlowInteractive,
 	}
 	entryBytes, _ := json.Marshal(entry)
 	fake.secrets[SecretKeyTokenPrefix+cacheKey] = string(entryBytes)
@@ -373,6 +375,7 @@ func TestDetectAvailableFlows(t *testing.T) {
 			AccessToken: "gcloud-fallback-token",
 			TokenType:   "Bearer",
 			ExpiresIn:   3600,
+			Scope:       "https://www.googleapis.com/auth/cloud-platform",
 		})
 		// 4) Explicit Login with FlowGcloudADC (refresh + userinfo)
 		mockHTTP.AddResponse(200, TokenResponse{
@@ -970,12 +973,14 @@ func BenchmarkGetToken_Cached(b *testing.B) {
 	// Use empty scope in key: refresh always returns a full-scope token (matches getStoredRefreshToken keying).
 	cacheKey := buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), "")
 	entry := tokenCacheEntry{
-		AccessToken: "cached",
-		TokenType:   "Bearer",
-		ExpiresAt:   time.Now().Add(1 * time.Hour),
-		Scope:       scope,
-		CachedAt:    time.Now(),
-		Flow:        auth.FlowInteractive,
+		AccessToken:    "cached",
+		TokenType:      "Bearer",
+		ExpiresAt:      time.Now().Add(1 * time.Hour),
+		Scope:          scope,
+		ScopesVerified: true,
+		CacheVersion:   currentTokenCacheVersion,
+		CachedAt:       time.Now(),
+		Flow:           auth.FlowInteractive,
 	}
 	entryBytes, _ := json.Marshal(entry)
 	fake.secrets[SecretKeyTokenPrefix+cacheKey] = string(entryBytes)

@@ -98,9 +98,15 @@ func (p *Plugin) adcLogin(ctx context.Context, req sdkplugin.LoginRequest, devic
 	}
 
 	// Determine scopes
-	scopes := req.Scopes
+	scopes, err := parseScopeList(req.Scopes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid requested scope: %w", err)
+	}
 	if len(scopes) == 0 {
-		scopes = cfg.DefaultScopes
+		scopes, err = parseScopeList(cfg.DefaultScopes)
+		if err != nil {
+			return nil, fmt.Errorf("invalid default scope: %w", err)
+		}
 	}
 	scopeStr := strings.Join(scopes, " ")
 
@@ -254,6 +260,12 @@ func (p *Plugin) adcLogin(ctx context.Context, req sdkplugin.LoginRequest, devic
 		return nil, fmt.Errorf("token exchange failed: token endpoint returned empty access_token")
 	}
 
+	grantedScopes, grantedScopeStr, err := resolveLoginGrantedScopes(scopes, tokenResp.Scope)
+	if err != nil {
+		settleCallbackFailure()
+		return nil, err
+	}
+
 	// Validate and extract claims before mutating stored credentials so an
 	// invalid ID token or failed userinfo lookup serves FailureHTML without
 	// overwriting any previously authenticated session.
@@ -286,7 +298,7 @@ func (p *Plugin) adcLogin(ctx context.Context, req sdkplugin.LoginRequest, devic
 		AccessToken: tokenResp.AccessToken,
 		TokenType:   tokenResp.TokenType,
 		ExpiresAt:   expiresAt,
-		Scope:       scopeStr,
+		Scope:       grantedScopeStr,
 		Flow:        auth.FlowInteractive,
 	}
 
@@ -295,7 +307,7 @@ func (p *Plugin) adcLogin(ctx context.Context, req sdkplugin.LoginRequest, devic
 	// cancellation won at any point (including during the detached legacy-mirror
 	// write), staged writes are rolled back to the prior session snapshot and
 	// FailureHTML matches the returned cancellation error.
-	_, err = p.storeCredentialsAndSeedTokenWithHook(ctx, cfg, &tokenResp, auth.FlowInteractive, scopes, "", clientID, claims, initialCacheKey, initialToken, gate.trySettleSuccess)
+	_, err = p.storeCredentialsAndSeedTokenWithHook(ctx, cfg, &tokenResp, auth.FlowInteractive, grantedScopes, "", clientID, claims, initialCacheKey, initialToken, gate.trySettleSuccess)
 	if err != nil {
 		settleCallbackFailure()
 		if errors.Is(err, ErrTimeout) || errors.Is(err, ErrUserCancelled) {
@@ -357,34 +369,45 @@ func (g *callbackCommitGate) trySettleSuccess(ctx context.Context) error {
 // serializing refresh-grant consumption for ctx's profile without holding
 // profileLock across external HTTP calls.
 func (p *Plugin) mintToken(ctx context.Context, scope string) (*auth.Token, error) {
+	cfg, err := p.effectiveConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	unlock, err := p.acquireRefreshLock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	token, _, err := p.mintTokenLocked(ctx, scope)
-	return token, err
+	token, _, scopesVerified, sessionVerifiedScopes, err := p.mintTokenLocked(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, token, scopesVerified, sessionVerifiedScopes); scopeErr != nil {
+		return nil, scopeErr
+	}
+	return token, nil
 }
 
 // mintTokenLocked performs a single refresh-token exchange while the caller
 // holds acquireRefreshLock(ctx).
-func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token, string, error) {
+func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token, string, bool, []string, error) {
 	lgr := logr.FromContextOrDiscard(ctx)
 	lgr.V(1).Info("minting access token", "scope", scope)
 
 	cfg, err := p.effectiveConfig(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, nil, err
 	}
 	httpClient, err := p.httpClientForConfig(ctx, cfg)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, nil, err
 	}
 
 	refreshToken, metadata, err := p.loadSessionCredentials(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, nil, err
 	}
 
 	// For ADC flow, use the stored client ID as primary source, then fall
@@ -412,7 +435,7 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 
 	resp, err := httpClient.PostForm(ctx, tokenEndpoint, data)
 	if err != nil {
-		return nil, "", fmt.Errorf("token refresh failed: %w", err)
+		return nil, "", false, nil, fmt.Errorf("token refresh failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -423,38 +446,54 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 		bin := p.binaryName()
 		if errResp.Error == "invalid_grant" {
 			p.logoutIfRefreshRevisionMatches(ctx, metadata.SessionID, metadata.RefreshTokenID, metadata.RefreshTokenHash, refreshToken)
-			return nil, "", fmt.Errorf(
+			return nil, "", false, nil, fmt.Errorf(
 				"GCP credentials have expired or been revoked (%s). "+
 					"Run: %s auth login %s: %w",
 				sanitizeControlChars(errResp.ErrorDescription), bin, HandlerName, ErrTokenExpired)
 		}
-		return nil, "", fmt.Errorf(
+		return nil, "", false, nil, fmt.Errorf(
 			"token refresh failed: %s - %s. Run: %s auth login %s to re-authenticate",
 			sanitizeControlChars(errResp.Error), sanitizeControlChars(errResp.ErrorDescription), bin, HandlerName)
 	}
 
 	var tokenResp TokenResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseBytes)).Decode(&tokenResp); err != nil {
-		return nil, "", fmt.Errorf("failed to parse token response: %w", err)
+		return nil, "", false, nil, fmt.Errorf("failed to parse token response: %w", err)
 	}
 	if tokenResp.AccessToken == "" {
-		return nil, "", fmt.Errorf("token refresh failed: token endpoint returned empty access_token")
+		return nil, "", false, nil, fmt.Errorf("token refresh failed: token endpoint returned empty access_token")
 	}
 
-	// Persist rotated refresh tokens before returning or caching the access token
-	// so callers detect storage failures before relying on a superseded grant.
+	// Persist rotated refresh tokens before validating or returning the access
+	// token so a superseded refresh grant is never left in storage if the access
+	// token scope field is malformed.
 	if tokenResp.RefreshToken != "" && tokenResp.RefreshToken != refreshToken {
 		lgr.V(1).Info("refresh token rotated, storing new token")
 		if storeErr := p.storeRotatedCredentials(ctx, cfg, &tokenResp, metadata, refreshToken, clientID); storeErr != nil {
-			return nil, "", fmt.Errorf("persisting rotated refresh token: %w", storeErr)
+			return nil, "", false, nil, fmt.Errorf("persisting rotated refresh token: %w", storeErr)
 		}
+	}
+
+	respScopes, scopeParseErr := parseResponseScopeString(tokenResp.Scope)
+	if scopeParseErr != nil {
+		return nil, "", false, nil, fmt.Errorf("token refresh failed: token endpoint returned malformed scope value: %w", scopeParseErr)
 	}
 
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 
-	effectiveScope := scope
-	if tokenResp.Scope != "" {
-		effectiveScope = tokenResp.Scope
+	var sessionVerifiedScopes []string
+	if metadata.ScopesVerified && len(metadata.Scopes) > 0 {
+		sessionVerifiedScopes = splitScopes(metadata.Scopes)
+	}
+
+	var effectiveScope string
+	var scopesVerified bool
+	if len(respScopes) > 0 {
+		effectiveScope = strings.Join(respScopes, " ")
+		scopesVerified = true
+	} else if len(sessionVerifiedScopes) > 0 {
+		effectiveScope = strings.Join(sessionVerifiedScopes, " ")
+		scopesVerified = true
 	}
 
 	userFlow := metadata.Flow
@@ -469,7 +508,7 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 		Scope:       effectiveScope,
 		Flow:        userFlow,
 		SessionID:   metadata.SessionID,
-	}, clientID, nil
+	}, clientID, scopesVerified, sessionVerifiedScopes, nil
 }
 
 // getStoredRefreshToken gets a token using the stored refresh token, with caching.
@@ -477,10 +516,10 @@ func (p *Plugin) getStoredRefreshToken(ctx context.Context, scope string, forceR
 	return p.getStoredRefreshTokenWithMinValidFor(ctx, scope, forceRefresh, DefaultMinValidFor)
 }
 
-func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor time.Duration) (*auth.Token, string) {
+func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor time.Duration) (*auth.Token, string, bool, []string) {
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
-		return nil, ""
+		return nil, "", false, nil
 	}
 
 	mu := p.profileLock(ctx)
@@ -489,7 +528,7 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 
 	metadata, _, hasRefresh, err := p.inspectStoredMetadataAndRefreshUnlocked(ctx)
 	if err != nil || metadata == nil || !isRefreshTokenFlow(metadata.Flow) {
-		return nil, ""
+		return nil, "", false, nil
 	}
 
 	userFlow := metadata.Flow
@@ -505,16 +544,25 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 	// Use empty scope in key because mintToken/refresh never passes scope to
 	// Google -- the token always covers all authorized scopes.
 	cacheKey := buildCacheKey(userFlow, fingerprintHash(storedClientID), "")
-	cached, cacheErr := cacheGetWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey)
+	cached, entryVerified, entryVersion, cacheErr := cacheGetEntryWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey)
 	if cacheErr != nil || cached == nil || !cached.IsValidFor(minValidFor) {
-		return nil, ""
+		return nil, "", false, nil
 	}
 	if !hasRefresh && sessionID != "" {
 		if cached.SessionID != sessionID {
-			return nil, ""
+			return nil, "", false, nil
 		}
 	} else if cached.SessionID != "" && sessionID != "" && cached.SessionID != sessionID {
-		return nil, ""
+		return nil, "", false, nil
+	}
+	if entryVersion < currentTokenCacheVersion {
+		if hasRefresh {
+			// Refresh legacy pre-verification cache entries so unverified
+			// requested-scope labels are replaced by token-endpoint grants.
+			return nil, "", false, nil
+		}
+		cached.Scope = ""
+		entryVerified = false
 	}
 	if cached.Flow == "" {
 		cached.Flow = userFlow
@@ -522,7 +570,21 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 	if cached.SessionID == "" && sessionID != "" {
 		cached.SessionID = sessionID
 	}
-	return cached, storedClientID
+	var sessionVerifiedScopes []string
+	if metadata.ScopesVerified && len(metadata.Scopes) > 0 {
+		sessionVerifiedScopes = splitScopes(metadata.Scopes)
+	}
+	scopesVerified := entryVerified
+	if !scopesVerified {
+		cached.Scope = ""
+		if len(sessionVerifiedScopes) > 0 {
+			cached.Scope = strings.Join(sessionVerifiedScopes, " ")
+			scopesVerified = true
+		}
+	} else if len(splitScopes([]string{cached.Scope})) == 0 && len(sessionVerifiedScopes) > 0 {
+		cached.Scope = strings.Join(sessionVerifiedScopes, " ")
+	}
+	return cached, storedClientID, scopesVerified, sessionVerifiedScopes
 }
 
 func (p *Plugin) getStoredRefreshTokenWithMinValidFor(ctx context.Context, scope string, forceRefresh bool, minValidFor time.Duration) (*auth.Token, error) {
@@ -533,12 +595,20 @@ func (p *Plugin) getStoredRefreshTokenWithMinValidFor(ctx context.Context, scope
 func (p *Plugin) getStoredRefreshTokenWithIdentity(ctx context.Context, scope string, forceRefresh bool, minValidFor time.Duration) (*auth.Token, string, error) {
 	lgr := logr.FromContextOrDiscard(ctx)
 
+	cfg, err := p.effectiveConfig(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+
 	if minValidFor <= 0 {
 		minValidFor = DefaultMinValidFor
 	}
 
 	if !forceRefresh {
-		if cached, cachedClientID := p.lookupCachedRefreshFlowToken(ctx, minValidFor); cached != nil {
+		if cached, cachedClientID, scopesVerified, sessionVerifiedScopes := p.lookupCachedRefreshFlowToken(ctx, minValidFor); cached != nil {
+			if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, cached, scopesVerified, sessionVerifiedScopes); scopeErr != nil {
+				return nil, "", scopeErr
+			}
 			lgr.V(1).Info("using cached token", "scope", scope)
 			return cached, cachedClientID, nil
 		}
@@ -553,19 +623,26 @@ func (p *Plugin) getStoredRefreshTokenWithIdentity(ctx context.Context, scope st
 	// Re-check cache after acquiring refresh lock so concurrent callers coalesce
 	// onto the access token just minted by the preceding holder.
 	if !forceRefresh {
-		if cached, cachedClientID := p.lookupCachedRefreshFlowToken(ctx, minValidFor); cached != nil {
+		if cached, cachedClientID, scopesVerified, sessionVerifiedScopes := p.lookupCachedRefreshFlowToken(ctx, minValidFor); cached != nil {
+			if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, cached, scopesVerified, sessionVerifiedScopes); scopeErr != nil {
+				return nil, "", scopeErr
+			}
 			lgr.V(1).Info("using cached token", "scope", scope)
 			return cached, cachedClientID, nil
 		}
 	}
 
-	token, mintedClientID, err := p.mintTokenLocked(ctx, scope)
+	token, mintedClientID, scopesVerified, sessionVerifiedScopes, err := p.mintTokenLocked(ctx, scope)
 	if err != nil {
 		return nil, "", err
 	}
 
 	cacheKey := buildCacheKey(token.Flow, fingerprintHash(mintedClientID), "")
-	p.cacheTokenForSession(ctx, cacheKey, token)
+	p.cacheUserTokenForSession(ctx, cacheKey, token, scopesVerified)
+
+	if scopeErr := p.validateDirectUserTokenScopes(ctx, cfg, scope, token, scopesVerified, sessionVerifiedScopes); scopeErr != nil {
+		return nil, "", scopeErr
+	}
 
 	return token, mintedClientID, nil
 }

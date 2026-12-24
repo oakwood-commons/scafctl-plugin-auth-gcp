@@ -407,9 +407,11 @@ func TestMintToken_RefreshTokenRotation(t *testing.T) {
 
 	fake.secrets[SecretKeyRefreshToken] = "old-refresh-token"
 	meta := &TokenMetadata{
-		Claims:    &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:      auth.FlowInteractive,
-		SessionID: "session-1",
+		Claims:         &auth.Claims{Issuer: "https://accounts.google.com"},
+		Flow:           auth.FlowInteractive,
+		Scopes:         []string{"openid"},
+		ScopesVerified: true,
+		SessionID:      "session-1",
 	}
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -443,11 +445,14 @@ func TestGetStoredRefreshToken_Cached(t *testing.T) {
 	scope := "openid"
 	cacheKey := buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), "")
 	entry := tokenCacheEntry{
-		AccessToken: "cached-at",
-		TokenType:   "Bearer",
-		ExpiresAt:   time.Now().Add(time.Hour),
-		CachedAt:    time.Now(),
-		Flow:        auth.FlowInteractive,
+		AccessToken:    "cached-at",
+		TokenType:      "Bearer",
+		ExpiresAt:      time.Now().Add(time.Hour),
+		Scope:          scope,
+		ScopesVerified: true,
+		CacheVersion:   currentTokenCacheVersion,
+		CachedAt:       time.Now(),
+		Flow:           auth.FlowInteractive,
 	}
 	data, _ := json.Marshal(entry)
 	fake.secrets[SecretKeyTokenPrefix+cacheKey] = string(data)
@@ -679,13 +684,16 @@ func TestGetGcloudADCToken_Cached(t *testing.T) {
 
 	scope := "cloud-platform"
 	fingerprint := gcloudADCFingerprint(&adcCreds)
-	cacheKey := buildCacheKey(auth.FlowGcloudADC, fingerprint, scope)
+	cacheKey := buildCacheKey(auth.FlowGcloudADC, fingerprint, "")
 	entry := tokenCacheEntry{
-		AccessToken: "cached-gcloud-at",
-		TokenType:   "Bearer",
-		ExpiresAt:   time.Now().Add(time.Hour),
-		CachedAt:    time.Now(),
-		Flow:        auth.FlowGcloudADC,
+		AccessToken:    "cached-gcloud-at",
+		TokenType:      "Bearer",
+		ExpiresAt:      time.Now().Add(time.Hour),
+		Scope:          scope,
+		ScopesVerified: true,
+		CacheVersion:   currentTokenCacheVersion,
+		CachedAt:       time.Now(),
+		Flow:           auth.FlowGcloudADC,
 	}
 	data, _ := json.Marshal(entry)
 	fake.secrets[SecretKeyTokenPrefix+cacheKey] = string(data)
@@ -715,6 +723,7 @@ func TestGetGcloudADCToken_Refresh(t *testing.T) {
 		AccessToken: "refreshed-at",
 		TokenType:   "Bearer",
 		ExpiresIn:   3600,
+		Scope:       "cloud-platform",
 	})
 
 	token, err := p.getGcloudADCToken(context.Background(), "cloud-platform", true)
@@ -1280,6 +1289,7 @@ func TestAcquireSourceToken_Fallbacks(t *testing.T) {
 			AccessToken: "refreshed",
 			TokenType:   "Bearer",
 			ExpiresIn:   3600,
+			Scope:       "cloud-platform",
 		})
 
 		token, err := p.acquireSourceToken(context.Background(), "cloud-platform", false)

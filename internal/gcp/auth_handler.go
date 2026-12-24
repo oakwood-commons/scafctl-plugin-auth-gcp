@@ -753,13 +753,31 @@ func (p *Plugin) GetStatus(ctx context.Context, handlerName string, req sdkplugi
 			status.ExpiresAt = cached.ExpiresAt
 		}
 	} else if metadata.Flow == auth.FlowGcloudADC {
-		if tokenErr := p.validateGcloudADCCredentials(ctx); tokenErr != nil {
+		creds, tokenErr := p.loadAndValidateGcloudADCCredentials(ctx)
+		fingerprintMatches := creds != nil && metadata.CredentialFingerprint != "" && metadata.CredentialFingerprint == gcloudADCFingerprint(creds)
+		if tokenErr != nil {
+			if !fingerprintMatches {
+				status.Claims = nil
+				status.Scopes = nil
+				status.ClientID = cfg.ImpersonateServiceAccount
+			}
 			status.Authenticated = false
 			status.Reason = "failed to validate gcloud ADC credentials"
 			var invalidErr *gcloudADCInvalidCredentialsError
 			if errors.As(tokenErr, &invalidErr) {
 				status.Reason = "gcloud ADC credentials are invalid; run 'gcloud auth application-default login' to re-authenticate"
 			}
+		} else if !fingerprintMatches {
+			return &auth.Status{
+				Authenticated: true,
+				Flow:          auth.FlowGcloudADC,
+				ClientID:      cfg.ImpersonateServiceAccount,
+				Claims: &auth.Claims{
+					Issuer: "https://accounts.google.com",
+					Name:   "gcloud ADC (application default credentials)",
+				},
+				IdentityType: auth.IdentityTypeUser,
+			}, nil
 		}
 	}
 
@@ -780,8 +798,11 @@ func (p *Plugin) GetToken(ctx context.Context, handlerName string, req sdkplugin
 	ctx = withResolvedConfig(ctx, cfg)
 
 	scope := req.Scope
-	if scope == "" {
+	if len(strings.Trim(scope, " \t")) == 0 {
 		return nil, fmt.Errorf("scope is required")
+	}
+	if _, scopeErr := parseScopeString(scope); scopeErr != nil {
+		return nil, fmt.Errorf("invalid scope: %w", scopeErr)
 	}
 
 	minValidFor := req.MinValidFor
