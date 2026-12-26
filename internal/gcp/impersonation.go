@@ -138,7 +138,7 @@ func (p *Plugin) getImpersonatedToken(ctx context.Context, sourceAccessToken, sc
 	return p.getImpersonatedTokenWithSource(ctx, &auth.Token{AccessToken: sourceAccessToken}, "", scope, forceRefresh, DefaultMinValidFor)
 }
 
-func resolveImpersonationSourceIdentity(cfg *Config, flow auth.Flow, capturedIdentity string, matchedMetadata *TokenMetadata) string {
+func resolveImpersonationSourceIdentity(cfg *Config, flow auth.Flow, capturedIdentity string, matchedMetadata *auth.HandlerMetadata) string {
 	if capturedIdentity != "" {
 		return capturedIdentity
 	}
@@ -178,7 +178,7 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 	var sessionID string
 	var effectiveFlow auth.Flow
 	var hasExplicitSourceFlow bool
-	var matchedMetadata *TokenMetadata
+	var matchedMetadata *auth.HandlerMetadata
 	if sourceToken != nil {
 		sessionID = sourceToken.SessionID
 		effectiveFlow = sourceToken.Flow
@@ -191,7 +191,7 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 				sessionID = metadata.SessionID
 			}
 			if effectiveFlow == "" {
-				effectiveFlow = metadata.Flow
+				effectiveFlow = metadata.LastLoginFlow
 			}
 		}
 	}

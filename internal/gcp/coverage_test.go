@@ -44,11 +44,12 @@ func TestStoreCredentials(t *testing.T) {
 	assert.Equal(t, "rt", fake.secrets[SecretKeyRefreshToken])
 
 	// Verify metadata stored
-	var meta TokenMetadata
+	var meta auth.HandlerMetadata
 	require.NoError(t, json.Unmarshal([]byte(fake.secrets[SecretKeyMetadata]), &meta))
-	assert.Equal(t, auth.FlowInteractive, meta.Flow)
+	assert.Equal(t, auth.FlowInteractive, meta.LastLoginFlow)
 	assert.NotEmpty(t, meta.SessionID)
-	assert.False(t, meta.RefreshTokenExpiresAt.IsZero())
+	assert.False(t, meta.ExpiresAt.IsZero())
+	assert.False(t, meta.LastRefresh.IsZero())
 }
 
 func TestStoreCredentials_NoRefreshToken(t *testing.T) {
@@ -67,10 +68,10 @@ func TestStoreCredentials_NoRefreshToken(t *testing.T) {
 	_, exists := fake.secrets[SecretKeyRefreshToken]
 	assert.False(t, exists)
 
-	var meta TokenMetadata
+	var meta auth.HandlerMetadata
 	require.NoError(t, json.Unmarshal([]byte(fake.secrets[SecretKeyMetadata]), &meta))
 	assert.Equal(t, "existing-session", meta.SessionID)
-	assert.True(t, meta.RefreshTokenExpiresAt.IsZero())
+	assert.True(t, meta.ExpiresAt.IsZero())
 }
 
 func TestStoreCredentials_NoHostClient(t *testing.T) {
@@ -91,9 +92,9 @@ func TestStoreMetadataOnly(t *testing.T) {
 	err := p.storeMetadataOnly(context.Background(), claims, auth.FlowServicePrincipal, []string{"cloud-platform"})
 	require.NoError(t, err)
 
-	var meta TokenMetadata
+	var meta auth.HandlerMetadata
 	require.NoError(t, json.Unmarshal([]byte(fake.secrets[SecretKeyMetadata]), &meta))
-	assert.Equal(t, auth.FlowServicePrincipal, meta.Flow)
+	assert.Equal(t, auth.FlowServicePrincipal, meta.LastLoginFlow)
 	assert.Equal(t, "sa@project.iam.gserviceaccount.com", meta.Claims.Email)
 	assert.NotEmpty(t, meta.SessionID)
 }
@@ -125,9 +126,9 @@ func TestLoadMetadata(t *testing.T) {
 	p, fake, _ := newTestPlugin(t)
 
 	t.Run("valid", func(t *testing.T) {
-		meta := TokenMetadata{
-			Claims: &auth.Claims{Email: "user@example.com"},
-			Flow:   auth.FlowInteractive,
+		meta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Email: "user@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
 		}
 		data, _ := json.Marshal(meta)
 		fake.secrets[SecretKeyMetadata] = string(data)
@@ -298,14 +299,14 @@ func TestGetStatus_WithSACredentials(t *testing.T) {
 func TestGetStatus_WithMetadataFlow(t *testing.T) {
 	p, fake, _ := newTestPlugin(t)
 
-	metadata := &TokenMetadata{
+	metadata := &auth.HandlerMetadata{
 		Claims: &auth.Claims{
 			Issuer:  "https://accounts.google.com",
 			Subject: "sa@project.iam.gserviceaccount.com",
 			Email:   "sa@project.iam.gserviceaccount.com",
 		},
-		Flow:   auth.FlowMetadata,
-		Scopes: []string{"cloud-platform"},
+		LastLoginFlow: auth.FlowMetadata,
+		Scopes:        []string{"cloud-platform"},
 	}
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -321,9 +322,9 @@ func TestResolveAndAcquireToken_Impersonation(t *testing.T) {
 
 	// Set up refresh token so acquireSourceToken works
 	fake.secrets[SecretKeyRefreshToken] = "refresh-token"
-	meta := &TokenMetadata{
-		Claims: &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:   auth.FlowInteractive,
+	meta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+		LastLoginFlow: auth.FlowInteractive,
 	}
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -354,9 +355,9 @@ func TestMintToken_Success(t *testing.T) {
 	p, fake, mockHTTP := newTestPlugin(t)
 
 	fake.secrets[SecretKeyRefreshToken] = "my-refresh-token"
-	meta := &TokenMetadata{
-		Claims: &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:   auth.FlowInteractive,
+	meta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+		LastLoginFlow: auth.FlowInteractive,
 	}
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -385,9 +386,9 @@ func TestMintToken_InvalidGrant(t *testing.T) {
 	p, fake, mockHTTP := newTestPlugin(t)
 
 	fake.secrets[SecretKeyRefreshToken] = "expired-token"
-	meta := &TokenMetadata{
-		Claims: &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:   auth.FlowInteractive,
+	meta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+		LastLoginFlow: auth.FlowInteractive,
 	}
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -406,13 +407,13 @@ func TestMintToken_RefreshTokenRotation(t *testing.T) {
 	p, fake, mockHTTP := newTestPlugin(t)
 
 	fake.secrets[SecretKeyRefreshToken] = "old-refresh-token"
-	meta := &TokenMetadata{
-		Claims:         &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:           auth.FlowInteractive,
-		Scopes:         []string{"openid"},
-		ScopesVerified: true,
-		SessionID:      "session-1",
+	meta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		Scopes:        []string{"openid"},
+		SessionID:     "session-1",
 	}
+	setMetaBool(meta, metaKeyScopesVerified, true)
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -435,9 +436,9 @@ func TestGetStoredRefreshToken_Cached(t *testing.T) {
 	p, fake, _ := newTestPlugin(t)
 
 	fake.secrets[SecretKeyRefreshToken] = "rt"
-	meta := &TokenMetadata{
-		Claims: &auth.Claims{Issuer: "https://accounts.google.com"},
-		Flow:   auth.FlowInteractive,
+	meta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+		LastLoginFlow: auth.FlowInteractive,
 	}
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -1278,9 +1279,9 @@ func TestAcquireSourceToken_Fallbacks(t *testing.T) {
 		t.Setenv("CLOUDSDK_CONFIG", t.TempDir())
 
 		fake.secrets[SecretKeyRefreshToken] = "rt"
-		meta := &TokenMetadata{
-			Claims: &auth.Claims{Issuer: "https://accounts.google.com"},
-			Flow:   auth.FlowInteractive,
+		meta := &auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
+			LastLoginFlow: auth.FlowInteractive,
 		}
 		metaBytes, _ := json.Marshal(meta)
 		fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -1788,14 +1789,14 @@ func TestGetStatus_GcloudADCFallback_EmptyAccessToken(t *testing.T) {
 func TestGetStatus_StoredRefreshToken_InvalidRAPT(t *testing.T) {
 	p, fake, mockHTTP := newTestPlugin(t)
 
-	metadata := &TokenMetadata{
+	metadata := &auth.HandlerMetadata{
 		Claims: &auth.Claims{
 			Issuer: "https://accounts.google.com",
 			Email:  "user@example.com",
 		},
-		Flow:      auth.FlowInteractive,
-		Scopes:    []string{"openid"},
-		SessionID: "test-session",
+		LastLoginFlow: auth.FlowInteractive,
+		Scopes:        []string{"openid"},
+		SessionID:     "test-session",
 	}
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -1816,14 +1817,14 @@ func TestGetStatus_StoredRefreshToken_InvalidRAPT(t *testing.T) {
 func TestGetStatus_StoredRefreshToken_GenericFailure(t *testing.T) {
 	p, fake, mockHTTP := newTestPlugin(t)
 
-	metadata := &TokenMetadata{
+	metadata := &auth.HandlerMetadata{
 		Claims: &auth.Claims{
 			Issuer: "https://accounts.google.com",
 			Email:  "user@example.com",
 		},
-		Flow:      auth.FlowInteractive,
-		Scopes:    []string{"openid"},
-		SessionID: "test-session",
+		LastLoginFlow: auth.FlowInteractive,
+		Scopes:        []string{"openid"},
+		SessionID:     "test-session",
 	}
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
@@ -1943,15 +1944,15 @@ func TestGetStatus_ServicePrincipalFlow(t *testing.T) {
 	t.Setenv("GOOGLE_EXTERNAL_ACCOUNT", "")
 	t.Setenv("CLOUDSDK_CONFIG", t.TempDir())
 
-	metadata := &TokenMetadata{
+	metadata := &auth.HandlerMetadata{
 		Claims: &auth.Claims{
 			Issuer:  "https://accounts.google.com",
 			Subject: "sa@project.iam.gserviceaccount.com",
 			Email:   "sa@project.iam.gserviceaccount.com",
 		},
-		Flow:                      auth.FlowServicePrincipal,
-		ImpersonateServiceAccount: "target@project.iam.gserviceaccount.com",
+		LastLoginFlow: auth.FlowServicePrincipal,
 	}
+	setMetaString(metadata, MetaKeyImpersonateServiceAccount, "target@project.iam.gserviceaccount.com")
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 

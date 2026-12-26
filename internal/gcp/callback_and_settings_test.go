@@ -1953,8 +1953,8 @@ func TestSessionRotation_InconsistentSession_ConcurrentLogout_AndHelpers(t *test
 		require.NoError(t, err)
 		require.True(t, hasRT)
 		assert.Equal(t, "rt-2", rt)
-		assert.Equal(t, "keep-proj", rotMeta.Project)
-		assert.Equal(t, "keep-sa@proj.iam.gserviceaccount.com", rotMeta.ImpersonateServiceAccount)
+		assert.Equal(t, "keep-proj", rotMeta.MetaString(MetaKeyProject))
+		assert.Equal(t, "keep-sa@proj.iam.gserviceaccount.com", rotMeta.MetaString(MetaKeyImpersonateServiceAccount))
 
 		// Concurrent late rotation carrying superseded revision (same SessionID "sess-rot-1",
 		// old RefreshTokenID/Hash from origMeta) must NOT overwrite rt-2!
@@ -1965,11 +1965,11 @@ func TestSessionRotation_InconsistentSession_ConcurrentLogout_AndHelpers(t *test
 		afterLateMeta, afterLateRT, _, err := p.inspectStoredMetadataAndRefresh(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, "rt-2", afterLateRT)
-		assert.Equal(t, rotMeta.RefreshTokenID, afterLateMeta.RefreshTokenID)
+		assert.Equal(t, rotMeta.MetaString(metaKeyRefreshTokenID), afterLateMeta.MetaString(metaKeyRefreshTokenID))
 
 		// Late invalid_grant carrying superseded revision (same SessionID "sess-rot-1",
 		// old RefreshTokenID/Hash from origMeta) must NOT wipe the rotated session!
-		p.logoutIfRefreshRevisionMatches(context.Background(), origMeta.SessionID, origMeta.RefreshTokenID, origMeta.RefreshTokenHash, "rt-1")
+		p.logoutIfRefreshRevisionMatches(context.Background(), origMeta.SessionID, origMeta.MetaString(metaKeyRefreshTokenID), origMeta.MetaString(metaKeyRefreshTokenHash), "rt-1")
 		_, stillRT, stillHasRT, err := p.inspectStoredMetadataAndRefresh(context.Background())
 		require.NoError(t, err)
 		require.True(t, stillHasRT)
@@ -2008,7 +2008,7 @@ func TestSessionRotation_InconsistentSession_ConcurrentLogout_AndHelpers(t *test
 
 		// Corrupt the versioned refresh token in the store so its hash no longer matches metadata
 		fake.mu.Lock()
-		fake.secrets[p.versionedRefreshKey(context.Background(), meta.RefreshTokenID)] = "tampered-rt"
+		fake.secrets[p.versionedRefreshKey(context.Background(), meta.MetaString(metaKeyRefreshTokenID))] = "tampered-rt"
 		fake.mu.Unlock()
 
 		st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
@@ -2405,8 +2405,8 @@ func TestCredentialValidationAndSessionIsolation(t *testing.T) {
 		require.NoError(t, err)
 
 		// Even though SecretKeyRefreshToken still holds "alice-legacy-rt", Bob's metadata has
-		// NoRefreshToken: true so forceRefresh must NOT mint with Alice's refresh token!
-		_, hasRT, err := func() (*TokenMetadata, bool, error) {
+		// metaKeyNoRefreshToken: true so forceRefresh must NOT mint with Alice's refresh token!
+		_, hasRT, err := func() (*auth.HandlerMetadata, bool, error) {
 			m, _, hr, e := p.inspectStoredMetadataAndRefresh(context.Background())
 			return m, hr, e
 		}()

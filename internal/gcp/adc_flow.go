@@ -445,7 +445,7 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 
 		bin := p.binaryName()
 		if errResp.Error == "invalid_grant" {
-			p.logoutIfRefreshRevisionMatches(ctx, metadata.SessionID, metadata.RefreshTokenID, metadata.RefreshTokenHash, refreshToken)
+			p.logoutIfRefreshRevisionMatches(ctx, metadata.SessionID, metadata.MetaString(metaKeyRefreshTokenID), metadata.MetaString(metaKeyRefreshTokenHash), refreshToken)
 			return nil, "", false, nil, fmt.Errorf(
 				"GCP credentials have expired or been revoked (%s). "+
 					"Run: %s auth login %s: %w",
@@ -482,7 +482,7 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 
 	var sessionVerifiedScopes []string
-	if metadata.ScopesVerified && len(metadata.Scopes) > 0 {
+	if metaBool(metadata, metaKeyScopesVerified) && len(metadata.Scopes) > 0 {
 		sessionVerifiedScopes = splitScopes(metadata.Scopes)
 	}
 
@@ -496,7 +496,7 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 		scopesVerified = true
 	}
 
-	userFlow := metadata.Flow
+	userFlow := metadata.LastLoginFlow
 	if userFlow == "" {
 		userFlow = auth.FlowInteractive
 	}
@@ -527,11 +527,11 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 	defer mu.RUnlock()
 
 	metadata, _, hasRefresh, err := p.inspectStoredMetadataAndRefreshUnlocked(ctx)
-	if err != nil || metadata == nil || !isRefreshTokenFlow(metadata.Flow) {
+	if err != nil || metadata == nil || !isRefreshTokenFlow(metadata.LastLoginFlow) {
 		return nil, "", false, nil
 	}
 
-	userFlow := metadata.Flow
+	userFlow := metadata.LastLoginFlow
 	if userFlow == "" {
 		userFlow = auth.FlowInteractive
 	}
@@ -571,7 +571,7 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 		cached.SessionID = sessionID
 	}
 	var sessionVerifiedScopes []string
-	if metadata.ScopesVerified && len(metadata.Scopes) > 0 {
+	if metaBool(metadata, metaKeyScopesVerified) && len(metadata.Scopes) > 0 {
 		sessionVerifiedScopes = splitScopes(metadata.Scopes)
 	}
 	scopesVerified := entryVerified

@@ -34,21 +34,106 @@ var errInconsistentSession = errors.New("stored session credentials are inconsis
 // errMetadataNotFound indicates no stored session metadata exists for the profile.
 var errMetadataNotFound = errors.New("stored session metadata not found")
 
-// TokenMetadata stores information about the stored GCP credentials.
-type TokenMetadata struct {
-	Claims                    *auth.Claims `json:"claims"`
-	RefreshTokenExpiresAt     time.Time    `json:"refreshTokenExpiresAt,omitempty"`
-	Flow                      auth.Flow    `json:"flow"`
-	ClientID                  string       `json:"clientId,omitempty"`
-	Project                   string       `json:"project,omitempty"`
-	ImpersonateServiceAccount string       `json:"impersonateServiceAccount,omitempty"`
-	Scopes                    []string     `json:"scopes,omitempty"`
-	ScopesVerified            bool         `json:"scopesVerified,omitempty"`
-	CredentialFingerprint     string       `json:"credentialFingerprint,omitempty"`
-	SessionID                 string       `json:"sessionId,omitempty"`
-	RefreshTokenID            string       `json:"refreshTokenId,omitempty"`
-	RefreshTokenHash          string       `json:"refreshTokenSha256,omitempty"`
-	NoRefreshToken            bool         `json:"noRefreshToken,omitempty"`
+// errLegacyMetadata indicates stored session metadata uses the pre-canonical
+// schema and requires re-authentication.
+var errLegacyMetadata = errors.New("stored session metadata uses legacy format")
+
+// MetaKeyProject and MetaKeyImpersonateServiceAccount are the Metadata map keys
+// under which the gcp handler persists handler-specific configuration on
+// auth.HandlerMetadata. Exported so call sites and tests share one source of truth.
+const (
+	MetaKeyProject                   = "project"
+	MetaKeyImpersonateServiceAccount = "impersonateServiceAccount"
+)
+
+const (
+	metaKeyScopesVerified        = "scopesVerified"
+	metaKeyCredentialFingerprint = "credentialFingerprint"
+	metaKeyRefreshTokenID        = "refreshTokenId"
+	metaKeyRefreshTokenHash      = "refreshTokenSha256"
+	metaKeyNoRefreshToken        = "noRefreshToken"
+)
+
+func metaBool(md *auth.HandlerMetadata, key string) bool {
+	if md == nil {
+		return false
+	}
+	b, _ := md.Metadata[key].(bool)
+	return b
+}
+
+func setMetaString(md *auth.HandlerMetadata, key, val string) {
+	if val == "" {
+		return
+	}
+	md.SetMeta(key, val)
+}
+
+func setMetaBool(md *auth.HandlerMetadata, key string, val bool) {
+	if !val {
+		return
+	}
+	md.SetMeta(key, true)
+}
+
+func validateMetadataTypes(md *auth.HandlerMetadata) error {
+	if md == nil || len(md.Metadata) == 0 {
+		return nil
+	}
+	for _, key := range []string{
+		MetaKeyProject,
+		MetaKeyImpersonateServiceAccount,
+		metaKeyCredentialFingerprint,
+		metaKeyRefreshTokenID,
+		metaKeyRefreshTokenHash,
+	} {
+		if val, ok := md.Metadata[key]; ok {
+			if _, isStr := val.(string); !isStr {
+				return fmt.Errorf("%w: invalid type for metadata.%s", errInconsistentSession, key)
+			}
+		}
+	}
+	for _, key := range []string{
+		metaKeyScopesVerified,
+		metaKeyNoRefreshToken,
+	} {
+		if val, ok := md.Metadata[key]; ok {
+			if _, isBool := val.(bool); !isBool {
+				return fmt.Errorf("%w: invalid type for metadata.%s", errInconsistentSession, key)
+			}
+		}
+	}
+	return nil
+}
+
+func extractRefreshTokenID(raw string) string {
+	var md auth.HandlerMetadata
+	if err := json.Unmarshal([]byte(raw), &md); err == nil {
+		if revID := md.MetaString(metaKeyRefreshTokenID); revID != "" {
+			return revID
+		}
+	}
+	var legacy struct {
+		RefreshTokenID string `json:"refreshTokenId"`
+	}
+	if err := json.Unmarshal([]byte(raw), &legacy); err == nil {
+		return legacy.RefreshTokenID
+	}
+	return ""
+}
+
+func (p *Plugin) parseMetadata(raw string) (*auth.HandlerMetadata, error) {
+	var metadata auth.HandlerMetadata
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+	}
+	if metadata.LastLoginFlow == "" {
+		return nil, fmt.Errorf("%w: please re-authenticate with '%s auth login %s'", errLegacyMetadata, p.binaryName(), HandlerName)
+	}
+	if err := validateMetadataTypes(&metadata); err != nil {
+		return nil, err
+	}
+	return &metadata, nil
 }
 
 // TokenResponse represents the response from GCP token endpoints.
@@ -149,8 +234,8 @@ func (p *Plugin) storeCredentialsAndSeedTokenWithHook(ctx context.Context, cfg *
 // storeRotatedCredentials updates stored credentials for a refresh-token
 // rotation only if expectedMeta.SessionID and its refresh-token revision/hash
 // (or legacy stored refresh token) still match the active session, preserving
-// the session's Project and ImpersonateServiceAccount fields.
-func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, tokenResp *TokenResponse, expectedMeta *TokenMetadata, expectedRefreshToken string, clientID string) error {
+// the session's Project and ImpersonateServiceAccount metadata fields.
+func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, tokenResp *TokenResponse, expectedMeta *auth.HandlerMetadata, expectedRefreshToken string, clientID string) error {
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return fmt.Errorf("host service not available")
@@ -167,17 +252,22 @@ func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, token
 	if !found {
 		return nil
 	}
-	var curMeta TokenMetadata
-	if parseErr := json.Unmarshal([]byte(curMetaRaw), &curMeta); parseErr != nil {
+	curMeta, parseErr := p.parseMetadata(curMetaRaw)
+	if parseErr != nil {
+		if errors.Is(parseErr, errLegacyMetadata) {
+			return nil
+		}
 		return fmt.Errorf("failed to parse current session metadata: %w", parseErr)
 	}
+	expectedRevID := expectedMeta.MetaString(metaKeyRefreshTokenID)
+	expectedHash := expectedMeta.MetaString(metaKeyRefreshTokenHash)
 	if curMeta.SessionID != expectedMeta.SessionID ||
-		curMeta.RefreshTokenID != expectedMeta.RefreshTokenID ||
-		curMeta.RefreshTokenHash != expectedMeta.RefreshTokenHash ||
-		curMeta.NoRefreshToken != expectedMeta.NoRefreshToken {
+		curMeta.MetaString(metaKeyRefreshTokenID) != expectedRevID ||
+		curMeta.MetaString(metaKeyRefreshTokenHash) != expectedHash ||
+		metaBool(curMeta, metaKeyNoRefreshToken) != metaBool(expectedMeta, metaKeyNoRefreshToken) {
 		return nil
 	}
-	if expectedMeta.RefreshTokenID == "" && expectedMeta.RefreshTokenHash == "" && expectedRefreshToken != "" {
+	if expectedRevID == "" && expectedHash == "" && expectedRefreshToken != "" {
 		legacyRT, legacyFound, legacyErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixRefreshToken))
 		if legacyErr != nil {
 			return fmt.Errorf("failed to inspect current refresh token: %w", legacyErr)
@@ -191,10 +281,10 @@ func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, token
 	if cfg != nil {
 		*preservedCfg = *cfg
 	}
-	preservedCfg.Project = expectedMeta.Project
-	preservedCfg.ImpersonateServiceAccount = expectedMeta.ImpersonateServiceAccount
+	preservedCfg.Project = expectedMeta.MetaString(MetaKeyProject)
+	preservedCfg.ImpersonateServiceAccount = expectedMeta.MetaString(MetaKeyImpersonateServiceAccount)
 
-	_, err = p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.Flow, expectedMeta.Scopes, expectedMeta.ScopesVerified, expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
+	_, err = p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.LastLoginFlow, expectedMeta.Scopes, metaBool(expectedMeta, metaKeyScopesVerified), expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
 	return err
 }
 
@@ -271,25 +361,27 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 		seedRaw = marshaledSeed
 	}
 
-	metadata := &TokenMetadata{
-		Claims:                    claims,
-		Flow:                      flow,
-		ClientID:                  clientID,
-		Project:                   cfg.Project,
-		ImpersonateServiceAccount: cfg.ImpersonateServiceAccount,
-		Scopes:                    scopes,
-		ScopesVerified:            scopesVerified,
-		SessionID:                 sessionID,
+	metadata := &auth.HandlerMetadata{
+		Claims:        claims,
+		LastLoginFlow: flow,
+		ClientID:      clientID,
+		Scopes:        scopes,
+		SessionID:     sessionID,
 	}
+	setMetaString(metadata, MetaKeyProject, cfg.Project)
+	setMetaString(metadata, MetaKeyImpersonateServiceAccount, cfg.ImpersonateServiceAccount)
+	setMetaBool(metadata, metaKeyScopesVerified, scopesVerified)
 
 	var revID string
 	if tokenResp.RefreshToken != "" {
 		revID = uuid.New().String()
-		metadata.RefreshTokenExpiresAt = time.Now().Add(180 * 24 * time.Hour)
-		metadata.RefreshTokenID = revID
-		metadata.RefreshTokenHash = fingerprintHash(tokenResp.RefreshToken)
+		now := time.Now()
+		metadata.ExpiresAt = now.Add(180 * 24 * time.Hour)
+		metadata.LastRefresh = now
+		setMetaString(metadata, metaKeyRefreshTokenID, revID)
+		setMetaString(metadata, metaKeyRefreshTokenHash, fingerprintHash(tokenResp.RefreshToken))
 	} else {
-		metadata.NoRefreshToken = true
+		setMetaBool(metadata, metaKeyNoRefreshToken, true)
 	}
 
 	metadataBytes, err := json.Marshal(metadata)
@@ -309,10 +401,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 	}
 	var prevRevID string
 	if hadPrevMeta {
-		var prevMeta TokenMetadata
-		if pErr := json.Unmarshal([]byte(prevMetaRaw), &prevMeta); pErr == nil {
-			prevRevID = prevMeta.RefreshTokenID
-		}
+		prevRevID = extractRefreshTokenID(prevMetaRaw)
 	}
 
 	var prevLegacyRaw string
@@ -363,15 +452,15 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 						restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
 					}
 					if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-						var verifyMeta TokenMetadata
-						stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.RefreshTokenID == revID
+						var verifyMeta auth.HandlerMetadata
+						stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.MetaString(metaKeyRefreshTokenID) == revID
 						if !stillReferenced {
 							_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
 						}
 					}
 				} else if hasInitialSeed {
 					if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-						var verifyMeta TokenMetadata
+						var verifyMeta auth.HandlerMetadata
 						stillActive := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.SessionID == sessionID
 						if !stillActive {
 							restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
@@ -409,8 +498,8 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 				return "", fmt.Errorf("failed to store metadata: %w", err)
 			}
 
-			var curMeta TokenMetadata
-			committedOurRev := curFound && json.Unmarshal([]byte(curMetaRaw), &curMeta) == nil && curMeta.RefreshTokenID == revID
+			var curMeta auth.HandlerMetadata
+			committedOurRev := curFound && json.Unmarshal([]byte(curMetaRaw), &curMeta) == nil && curMeta.MetaString(metaKeyRefreshTokenID) == revID
 			if !committedOurRev {
 				_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
 				reconcileCancel()
@@ -422,8 +511,8 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			if !isRotation {
 				restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
 				if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-					var verifyMeta TokenMetadata
-					stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.RefreshTokenID == revID
+					var verifyMeta auth.HandlerMetadata
+					stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.MetaString(metaKeyRefreshTokenID) == revID
 					if !stillReferenced {
 						_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
 					}
@@ -464,8 +553,8 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 					restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
 				}
 				if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-					var verifyMeta TokenMetadata
-					stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.RefreshTokenID == revID
+					var verifyMeta auth.HandlerMetadata
+					stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.MetaString(metaKeyRefreshTokenID) == revID
 					if !stillReferenced {
 						_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
 					}
@@ -497,7 +586,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
 			curMetaRaw, curFound, readErr := hostClient.GetSecret(reconcileCtx, metadataKey)
 			if readErr == nil {
-				var curMeta TokenMetadata
+				var curMeta auth.HandlerMetadata
 				committedOurSession := curFound && json.Unmarshal([]byte(curMetaRaw), &curMeta) == nil && curMeta.SessionID == sessionID
 				if !committedOurSession {
 					if seededKey != "" {
@@ -507,7 +596,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 					restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
 					if seededKey != "" {
 						if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-							var verifyMeta TokenMetadata
+							var verifyMeta auth.HandlerMetadata
 							stillActive := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.SessionID == sessionID
 							if !stillActive {
 								restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
@@ -526,7 +615,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 				restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
 				if hasInitialSeed {
 					if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-						var verifyMeta TokenMetadata
+						var verifyMeta auth.HandlerMetadata
 						stillActive := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.SessionID == sessionID
 						if !stillActive {
 							restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
@@ -555,8 +644,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 	if prevRevID != "" && prevRevID != revID {
 		cleanupCtx, cleanupCancel := p.newCleanupContext(ctx)
 		if curMetaRaw, curFound, curErr := hostClient.GetSecret(cleanupCtx, metadataKey); curErr == nil && curFound {
-			var curMeta TokenMetadata
-			if pErr := json.Unmarshal([]byte(curMetaRaw), &curMeta); pErr == nil && curMeta.RefreshTokenID != prevRevID {
+			if extractRefreshTokenID(curMetaRaw) != prevRevID {
 				_ = hostClient.DeleteSecret(cleanupCtx, p.versionedRefreshKey(ctx, prevRevID))
 			}
 		}
@@ -608,24 +696,21 @@ func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth
 	}
 	var prevRevID string
 	if hadPrevMeta {
-		var prevMeta TokenMetadata
-		if pErr := json.Unmarshal([]byte(prevMetaRaw), &prevMeta); pErr == nil {
-			prevRevID = prevMeta.RefreshTokenID
-		}
+		prevRevID = extractRefreshTokenID(prevMetaRaw)
 	}
 
 	sessionID := uuid.New().String()
-	metadata := &TokenMetadata{
-		Claims:                    claims,
-		Flow:                      flow,
-		Project:                   cfg.Project,
-		ImpersonateServiceAccount: cfg.ImpersonateServiceAccount,
-		Scopes:                    scopes,
-		ScopesVerified:            scopesVerified,
-		CredentialFingerprint:     credentialFingerprint,
-		SessionID:                 sessionID,
-		NoRefreshToken:            true,
+	metadata := &auth.HandlerMetadata{
+		Claims:        claims,
+		LastLoginFlow: flow,
+		Scopes:        scopes,
+		SessionID:     sessionID,
 	}
+	setMetaString(metadata, MetaKeyProject, cfg.Project)
+	setMetaString(metadata, MetaKeyImpersonateServiceAccount, cfg.ImpersonateServiceAccount)
+	setMetaBool(metadata, metaKeyScopesVerified, scopesVerified)
+	setMetaString(metadata, metaKeyCredentialFingerprint, credentialFingerprint)
+	setMetaBool(metadata, metaKeyNoRefreshToken, true)
 
 	metadataBytes, err := json.Marshal(metadata)
 	if err != nil {
@@ -635,7 +720,7 @@ func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth
 	if err := hostClient.SetSecret(ctx, metadataKey, string(metadataBytes)); err != nil {
 		reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
 		if curMetaRaw, curFound, readErr := hostClient.GetSecret(reconcileCtx, metadataKey); readErr == nil && curFound {
-			var curMeta TokenMetadata
+			var curMeta auth.HandlerMetadata
 			if json.Unmarshal([]byte(curMetaRaw), &curMeta) == nil && curMeta.SessionID == sessionID {
 				restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
 			}
@@ -677,7 +762,7 @@ func (p *Plugin) storeMetadataWithInitialToken(ctx context.Context, claims *auth
 
 // inspectStoredMetadataAndRefresh reads metadata and any associated refresh
 // token atomically under the profile read lock.
-func (p *Plugin) inspectStoredMetadataAndRefresh(ctx context.Context) (*TokenMetadata, string, bool, error) {
+func (p *Plugin) inspectStoredMetadataAndRefresh(ctx context.Context) (*auth.HandlerMetadata, string, bool, error) {
 	mu := p.profileLock(ctx)
 	mu.RLock()
 	defer mu.RUnlock()
@@ -686,10 +771,10 @@ func (p *Plugin) inspectStoredMetadataAndRefresh(ctx context.Context) (*TokenMet
 }
 
 func isRefreshTokenFlow(flow auth.Flow) bool {
-	return flow == "" || flow == auth.FlowInteractive || flow == auth.FlowDeviceCode
+	return flow == auth.FlowInteractive || flow == auth.FlowDeviceCode
 }
 
-func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*TokenMetadata, string, bool, error) {
+func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*auth.HandlerMetadata, string, bool, error) {
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return nil, "", false, fmt.Errorf("host service not available")
@@ -703,18 +788,18 @@ func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*
 		return nil, "", false, fmt.Errorf("%w: %s", errMetadataNotFound, p.secretKey(ctx, secretSuffixMetadata))
 	}
 
-	var metadata TokenMetadata
-	if err := json.Unmarshal([]byte(metaRaw), &metadata); err != nil {
-		return nil, "", false, fmt.Errorf("failed to unmarshal metadata: %w", err)
+	metadata, err := p.parseMetadata(metaRaw)
+	if err != nil {
+		return nil, "", false, err
 	}
 
-	if !isRefreshTokenFlow(metadata.Flow) || metadata.NoRefreshToken {
-		return &metadata, "", false, nil
+	if !isRefreshTokenFlow(metadata.LastLoginFlow) || metaBool(metadata, metaKeyNoRefreshToken) {
+		return metadata, "", false, nil
 	}
 
 	var refreshToken string
-	if metadata.RefreshTokenID != "" {
-		verRT, verFound, verErr := hostClient.GetSecret(ctx, p.versionedRefreshKey(ctx, metadata.RefreshTokenID))
+	if revID := metadata.MetaString(metaKeyRefreshTokenID); revID != "" {
+		verRT, verFound, verErr := hostClient.GetSecret(ctx, p.versionedRefreshKey(ctx, revID))
 		if verErr != nil {
 			return nil, "", false, verErr
 		}
@@ -734,26 +819,26 @@ func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*
 	}
 
 	// When metadata bound a specific refresh token hash, require a matching token.
-	if metadata.RefreshTokenHash != "" {
-		if refreshToken == "" || fingerprintHash(refreshToken) != metadata.RefreshTokenHash {
+	if expectedHash := metadata.MetaString(metaKeyRefreshTokenHash); expectedHash != "" {
+		if refreshToken == "" || fingerprintHash(refreshToken) != expectedHash {
 			return nil, "", false, errInconsistentSession
 		}
-		return &metadata, refreshToken, true, nil
+		return metadata, refreshToken, true, nil
 	}
 
 	if refreshToken != "" {
-		return &metadata, refreshToken, true, nil
+		return metadata, refreshToken, true, nil
 	}
 
-	return &metadata, "", false, nil
+	return metadata, "", false, nil
 }
 
 // loadSessionCredentials atomically loads a refresh-token-backed session
 // (refresh token + metadata) for mintToken.
-func (p *Plugin) loadSessionCredentials(ctx context.Context) (string, *TokenMetadata, error) {
+func (p *Plugin) loadSessionCredentials(ctx context.Context) (string, *auth.HandlerMetadata, error) {
 	metadata, refreshToken, hasRefresh, err := p.inspectStoredMetadataAndRefresh(ctx)
 	if err != nil {
-		if errors.Is(err, errInconsistentSession) {
+		if errors.Is(err, errInconsistentSession) || errors.Is(err, errLegacyMetadata) {
 			return "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, err)
 		}
 		return "", nil, ErrNotAuthenticated
@@ -769,7 +854,7 @@ func (p *Plugin) loadSessionCredentials(ctx context.Context) (string, *TokenMeta
 // matches the stored principal claim, or "" otherwise.
 func (p *Plugin) readFlowSessionID(ctx context.Context, expectedFlow auth.Flow, expectedPrincipal string) string {
 	metadata, err := p.loadMetadata(ctx)
-	if err != nil || metadata == nil || metadata.Flow != expectedFlow {
+	if err != nil || metadata == nil || metadata.LastLoginFlow != expectedFlow {
 		return ""
 	}
 	if expectedPrincipal != "" {
@@ -820,8 +905,8 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 		if err != nil || !found || metaRaw == "" {
 			return
 		}
-		var curMeta TokenMetadata
-		if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil || curMeta.SessionID != token.SessionID {
+		curMeta, parseErr := p.parseMetadata(metaRaw)
+		if parseErr != nil || curMeta.SessionID != token.SessionID {
 			return
 		}
 	} else if credentialFingerprint != "" {
@@ -830,11 +915,12 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 			return
 		}
 		if found && metaRaw != "" {
-			var curMeta TokenMetadata
-			if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil {
+			curMeta, parseErr := p.parseMetadata(metaRaw)
+			if parseErr != nil {
 				return
 			}
-			if curMeta.SessionID != "" && (curMeta.Flow != auth.FlowGcloudADC || (curMeta.CredentialFingerprint != "" && curMeta.CredentialFingerprint == credentialFingerprint)) {
+			storedFP := curMeta.MetaString(metaKeyCredentialFingerprint)
+			if curMeta.SessionID != "" && (curMeta.LastLoginFlow != auth.FlowGcloudADC || (storedFP != "" && storedFP == credentialFingerprint)) {
 				return
 			}
 		}
@@ -866,7 +952,7 @@ func (p *Plugin) loadRefreshToken(ctx context.Context) (string, error) {
 }
 
 // loadMetadata loads the stored token metadata from the host secret store.
-func (p *Plugin) loadMetadata(ctx context.Context) (*TokenMetadata, error) {
+func (p *Plugin) loadMetadata(ctx context.Context) (*auth.HandlerMetadata, error) {
 	mu := p.profileLock(ctx)
 	mu.RLock()
 	defer mu.RUnlock()
@@ -876,12 +962,7 @@ func (p *Plugin) loadMetadata(ctx context.Context) (*TokenMetadata, error) {
 		return nil, err
 	}
 
-	var metadata TokenMetadata
-	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
-	}
-
-	return &metadata, nil
+	return p.parseMetadata(raw)
 }
 
 // getSecret retrieves a secret value from the host secret store.
