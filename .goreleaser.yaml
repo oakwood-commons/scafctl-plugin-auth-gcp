@@ -51,25 +51,25 @@ changelog:
     {{- end -}}
     {{- if .Logins }} ({{ .Logins | englishJoin }}){{ end -}}
   groups:
-    - title: "Breaking Changes"
+    - title: "💥 Breaking Changes"
       regexp: '^[a-zA-Z]+(\([^)]+\))?!:.+$'
       order: 0
-    - title: "Features"
+    - title: "🚀 Features"
       regexp: '^feat(\([^)]+\))?:.+$'
       order: 1
-    - title: "Bug Fixes"
+    - title: "🐛 Bug Fixes"
       regexp: '^fix(\([^)]+\))?:.+$'
       order: 2
-    - title: "Performance"
+    - title: "⚡ Performance"
       regexp: '^perf(\([^)]+\))?:.+$'
       order: 3
-    - title: "Refactor"
+    - title: "🚜 Refactor"
       regexp: '^refactor(\([^)]+\))?:.+$'
       order: 4
-    - title: "Documentation"
+    - title: "📚 Documentation"
       regexp: '^docs(\([^)]+\))?:.+$'
       order: 5
-    - title: "Build & Dependencies"
+    - title: "⚙️ Build & Dependencies"
       regexp: '^build(\([^)]+\))?:.+$'
       order: 6
     - title: "Other"
