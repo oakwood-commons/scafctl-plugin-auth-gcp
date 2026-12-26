@@ -329,9 +329,9 @@ func (p *Plugin) getGcloudADCTokenForCreds(ctx context.Context, creds *GcloudADC
 	var sessionID string
 	var metadataScopes []string
 	var metadataVerified bool
-	if meta, metaErr := p.loadMetadata(ctx); metaErr == nil && meta != nil && meta.Flow == auth.FlowGcloudADC && meta.CredentialFingerprint == fingerprint {
+	if meta, metaErr := p.loadMetadata(ctx); metaErr == nil && meta != nil && meta.LastLoginFlow == auth.FlowGcloudADC && meta.MetaString(metaKeyCredentialFingerprint) == fingerprint {
 		sessionID = meta.SessionID
-		if meta.ScopesVerified && len(meta.Scopes) > 0 {
+		if metaBool(meta, metaKeyScopesVerified) && len(meta.Scopes) > 0 {
 			metadataScopes = splitScopes(meta.Scopes)
 			metadataVerified = true
 		}

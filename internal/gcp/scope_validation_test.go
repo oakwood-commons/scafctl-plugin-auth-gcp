@@ -393,7 +393,7 @@ func TestGetToken_ValidatesGrantedScopesAndPreservesImpersonation(t *testing.T) 
 		// Stored metadata retains the original verified refresh grant (including cloud-platform.read-only).
 		metaAfterRot, err := p.loadMetadata(context.Background())
 		require.NoError(t, err)
-		assert.True(t, metaAfterRot.ScopesVerified)
+		assert.True(t, metaBool(metaAfterRot, metaKeyScopesVerified))
 		assert.Equal(t, []string{
 			"openid",
 			"https://www.googleapis.com/auth/userinfo.email",
@@ -604,11 +604,12 @@ func TestLegacyUnverifiedCacheAndMetadataAreNotTrusted(t *testing.T) {
 		p, fake, mockHTTP := newTestPlugin(t)
 		p.cfg.BinaryName = "scafctl"
 
-		legacyMeta, err := json.Marshal(TokenMetadata{
-			Claims:    &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy@example.com"},
-			Flow:      auth.FlowInteractive,
-			Scopes:    []string{"openid", "https://www.googleapis.com/auth/drive"},
-			SessionID: "legacy-session-1",
+		legacyMeta, err := json.Marshal(auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			Scopes:        []string{"openid", "https://www.googleapis.com/auth/drive"},
+			SessionID:     "legacy-session-1",
+			Metadata:      map[string]any{metaKeyRefreshTokenHash: fingerprintHash("legacy-rt")},
 		})
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)
@@ -653,11 +654,12 @@ func TestLegacyUnverifiedCacheAndMetadataAreNotTrusted(t *testing.T) {
 	t.Run("legacy unverified metadata with omitted refresh scope rejects direct requests while preserving impersonation", func(t *testing.T) {
 		p, fake, mockHTTP := newTestPlugin(t)
 
-		legacyMeta, err := json.Marshal(TokenMetadata{
-			Claims:    &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy2@example.com"},
-			Flow:      auth.FlowInteractive,
-			Scopes:    []string{"openid", "https://www.googleapis.com/auth/drive"},
-			SessionID: "legacy-session-2",
+		legacyMeta, err := json.Marshal(auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy2@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			Scopes:        []string{"openid", "https://www.googleapis.com/auth/drive"},
+			SessionID:     "legacy-session-2",
+			Metadata:      map[string]any{metaKeyRefreshTokenHash: fingerprintHash("legacy-rt-2")},
 		})
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)
@@ -693,13 +695,14 @@ func TestLegacyUnverifiedCacheAndMetadataAreNotTrusted(t *testing.T) {
 	t.Run("legacy refresh-token-less session requires re-login on direct request while keeping impersonation", func(t *testing.T) {
 		p, fake, mockHTTP := newTestPlugin(t)
 
-		legacyMeta, err := json.Marshal(TokenMetadata{
-			Claims:         &auth.Claims{Issuer: "https://accounts.google.com", Email: "nort@example.com"},
-			Flow:           auth.FlowDeviceCode,
-			Scopes:         []string{"openid", "https://www.googleapis.com/auth/drive"},
-			SessionID:      "legacy-nort",
-			NoRefreshToken: true,
-		})
+		legacyMD := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "nort@example.com"},
+			LastLoginFlow: auth.FlowDeviceCode,
+			Scopes:        []string{"openid", "https://www.googleapis.com/auth/drive"},
+			SessionID:     "legacy-nort",
+		}
+		setMetaBool(&legacyMD, metaKeyNoRefreshToken, true)
+		legacyMeta, err := json.Marshal(legacyMD)
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)
 
@@ -1038,13 +1041,14 @@ func TestExactScopeComparisonAndMalformedResponsesAndRemediationFormatting(t *te
 		require.NoError(t, os.WriteFile(filepath.Join(adcDir, "application_default_credentials.json"), adcBytes, 0o600))
 
 		p, fake, mockHTTP := newTestPlugin(t)
-		legacyMeta, err := json.Marshal(TokenMetadata{
-			Claims:         &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy@example.com"},
-			Flow:           auth.FlowGcloudADC,
-			Scopes:         []string{defaultGcloudADCScope},
-			SessionID:      "legacy-adc-session",
-			NoRefreshToken: true,
-		})
+		legacyMD := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "legacy@example.com"},
+			LastLoginFlow: auth.FlowGcloudADC,
+			Scopes:        []string{defaultGcloudADCScope},
+			SessionID:     "legacy-adc-session",
+		}
+		setMetaBool(&legacyMD, metaKeyNoRefreshToken, true)
+		legacyMeta, err := json.Marshal(legacyMD)
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)
 

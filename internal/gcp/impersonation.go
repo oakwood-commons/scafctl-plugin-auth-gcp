@@ -138,7 +138,7 @@ func (p *Plugin) getImpersonatedToken(ctx context.Context, sourceAccessToken, sc
 	return p.getImpersonatedTokenWithSource(ctx, &auth.Token{AccessToken: sourceAccessToken}, "", scope, forceRefresh, DefaultMinValidFor)
 }
 
-func resolveImpersonationSourceIdentity(cfg *Config, flow auth.Flow, capturedIdentity string, matchedMetadata *TokenMetadata) string {
+func resolveImpersonationSourceIdentity(cfg *Config, flow auth.Flow, capturedIdentity string, matchedMetadata *auth.HandlerMetadata) string {
 	if capturedIdentity != "" {
 		return capturedIdentity
 	}
@@ -178,7 +178,7 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 	var sessionID string
 	var effectiveFlow auth.Flow
 	var hasExplicitSourceFlow bool
-	var matchedMetadata *TokenMetadata
+	var matchedMetadata *auth.HandlerMetadata
 	if sourceToken != nil {
 		sessionID = sourceToken.SessionID
 		effectiveFlow = sourceToken.Flow
@@ -191,7 +191,7 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 				sessionID = metadata.SessionID
 			}
 			if effectiveFlow == "" {
-				effectiveFlow = metadata.Flow
+				effectiveFlow = metadata.LastLoginFlow
 			}
 		}
 	}
@@ -203,8 +203,9 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 	// identity/session captured at source-token acquisition time (preserving
 	// targetSA-only fingerprint only for legacy direct getImpersonatedToken
 	// helper calls where neither sourceToken.Flow nor stored metadata is present).
+	isLegacyDirectCall := !hasExplicitSourceFlow && matchedMetadata == nil
 	impersonateFingerprint := fingerprintHash(targetSA)
-	if hasExplicitSourceFlow || sessionID != "" {
+	if !isLegacyDirectCall || sessionID != "" {
 		impersonateFingerprint = fingerprintHash(
 			targetSA + "|" + string(effectiveFlow) + "|" + sessionID + "|" + resolveImpersonationSourceIdentity(cfg, effectiveFlow, sourceIdentity, matchedMetadata),
 		)
@@ -212,7 +213,7 @@ func (p *Plugin) getImpersonatedTokenWithSource(ctx context.Context, sourceToken
 
 	prefix := p.tokenCachePrefix(ctx)
 	cacheKey := buildCacheKey("impersonation", impersonateFingerprint, scope)
-	if !forceRefresh {
+	if !forceRefresh && (isLegacyDirectCall || !isRefreshTokenFlow(effectiveFlow) || sessionID != "") {
 		if hostClient := p.hostClient(ctx); hostClient != nil {
 			cached, cacheErr := cacheGetWithPrefix(ctx, hostClient, prefix, cacheKey)
 			if cacheErr == nil && cached != nil && cached.IsValidFor(minValidFor) && cached.SessionID == sessionID {

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,9 @@ const (
 
 	// DefaultMinValidFor is the minimum remaining validity for a cached token.
 	DefaultMinValidFor = 5 * time.Minute
+
+	// maxStatusSessionAttempts bounds retries when stored session metadata changes concurrently.
+	maxStatusSessionAttempts = 2
 )
 
 // BrowserOpenFunc is the signature for a function that opens a URL in the browser.
@@ -462,6 +466,8 @@ func (p *Plugin) logoutInternal(ctx context.Context) error {
 	if beforeHadMeta {
 		if _, inspectedRT, hasRefresh, inspectErr := p.inspectStoredMetadataAndRefreshUnlocked(ctx); inspectErr == nil && hasRefresh {
 			rt = inspectedRT
+		} else if errors.Is(inspectErr, errLegacyMetadata) {
+			rt = p.inspectLegacyRefreshTokenForLogout(ctx, hostClient, beforeMetaRaw, beforeLegacyRT, beforeHadLegacyRT)
 		}
 	} else if beforeHadLegacyRT {
 		rt = beforeLegacyRT
@@ -502,7 +508,7 @@ func (p *Plugin) logoutInternal(ctx context.Context) error {
 		if !curHadMeta {
 			return nil
 		}
-		var beforeMeta, curMeta TokenMetadata
+		var beforeMeta, curMeta auth.HandlerMetadata
 		beforeParseErr := json.Unmarshal([]byte(beforeMetaRaw), &beforeMeta)
 		curParseErr := json.Unmarshal([]byte(curMetaRaw), &curMeta)
 		if beforeParseErr == nil && curParseErr == nil && beforeMeta.SessionID != "" {
@@ -537,8 +543,8 @@ func (p *Plugin) logoutIfSessionMatches(ctx context.Context, expectedSessionID s
 	if err != nil || !found || metaRaw == "" {
 		return
 	}
-	var curMeta TokenMetadata
-	if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil || curMeta.SessionID != expectedSessionID {
+	curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
+	if parseErr != nil || curMeta.SessionID != expectedSessionID {
 		return
 	}
 
@@ -549,9 +555,26 @@ func (p *Plugin) logoutIfSessionMatches(ctx context.Context, expectedSessionID s
 // invalidation only when both SessionID and the refresh-token revision/hash
 // (or legacy refresh token) still match the invalidated grant.
 func (p *Plugin) logoutIfRefreshRevisionMatches(ctx context.Context, expectedSessionID, expectedRevID, expectedHash, expectedRefreshToken string) {
+	expectedMeta := &auth.HandlerMetadata{SessionID: expectedSessionID}
+	if expectedRevID != "" {
+		setMetaString(expectedMeta, metaKeyRefreshTokenID, expectedRevID)
+	}
+	if expectedHash != "" {
+		setMetaString(expectedMeta, metaKeyRefreshTokenHash, expectedHash)
+	}
+	_ = p.logoutIfRefreshRevisionMatchesOrChanged(ctx, expectedMeta, expectedRefreshToken)
+}
+
+// logoutIfRefreshRevisionMatchesOrChanged clears stored credentials when the
+// stored session and refresh-token revision still match expectedMeta, or returns
+// true when the stored session was concurrently replaced, deleted, or modified.
+func (p *Plugin) logoutIfRefreshRevisionMatchesOrChanged(ctx context.Context, expectedMeta *auth.HandlerMetadata, expectedRefreshToken string) bool {
+	if expectedMeta == nil {
+		return true
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
-		return
+		return false
 	}
 
 	mu := p.profileLock(ctx)
@@ -559,27 +582,42 @@ func (p *Plugin) logoutIfRefreshRevisionMatches(ctx context.Context, expectedSes
 	defer mu.Unlock()
 
 	metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
-	if err != nil || !found || metaRaw == "" {
-		return
+	if err != nil {
+		return false
 	}
-	var curMeta TokenMetadata
-	if parseErr := json.Unmarshal([]byte(metaRaw), &curMeta); parseErr != nil {
-		return
+	if !found || metaRaw == "" {
+		return true
 	}
-	if curMeta.NoRefreshToken ||
-		curMeta.SessionID != expectedSessionID ||
-		curMeta.RefreshTokenID != expectedRevID ||
-		curMeta.RefreshTokenHash != expectedHash {
-		return
+	curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
+	if parseErr != nil {
+		return true
+	}
+	expectedRevID := expectedMeta.MetaString(metaKeyRefreshTokenID)
+	expectedHash := expectedMeta.MetaString(metaKeyRefreshTokenHash)
+	sessionMatched := curMeta.SessionID == expectedMeta.SessionID
+	if expectedMeta.LastLoginFlow != "" {
+		sessionMatched = sameMetadataSession(expectedMeta, curMeta)
+	}
+	if !sessionMatched ||
+		metaBool(curMeta, metaKeyNoRefreshToken) ||
+		curMeta.MetaString(metaKeyRefreshTokenID) != expectedRevID ||
+		curMeta.MetaString(metaKeyRefreshTokenHash) != expectedHash {
+		return true
 	}
 	if expectedRevID == "" && expectedHash == "" && expectedRefreshToken != "" {
 		legacyRT, legacyFound, legacyErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixRefreshToken))
-		if legacyErr != nil || !legacyFound || legacyRT != expectedRefreshToken {
-			return
+		if legacyErr != nil {
+			return false
+		}
+		if !legacyFound || legacyRT != expectedRefreshToken {
+			return true
 		}
 	}
 
-	p.logoutLocked(ctx, hostClient)
+	cleanupCtx, cleanupCancel := p.newCleanupContext(ctx)
+	defer cleanupCancel()
+	p.logoutLocked(cleanupCtx, hostClient)
+	return false
 }
 
 func (p *Plugin) logoutLocked(ctx context.Context, hostClient *sdkplugin.HostServiceClient) {
@@ -639,25 +677,211 @@ func (p *Plugin) GetStatus(ctx context.Context, handlerName string, req sdkplugi
 	}
 
 	// 3. Stored credentials in this profile
-	metadata, _, hasRefresh, credErr := p.inspectStoredMetadataAndRefresh(ctx)
-	if credErr != nil {
-		if errors.Is(credErr, errMetadataNotFound) {
-			// 4. Ambient GCE/GKE metadata server
-			if p.isMetadataServerAvailable(ctx) {
+	for attempt := range maxStatusSessionAttempts {
+		metadata, _, hasRefresh, credErr := p.inspectStoredMetadataAndRefresh(ctx)
+		if credErr != nil {
+			if errors.Is(credErr, context.Canceled) || errors.Is(credErr, context.DeadlineExceeded) {
+				return nil, credErr
+			}
+			if errors.Is(credErr, errMetadataNotFound) {
+				// 4. Ambient GCE/GKE metadata server
+				if p.isMetadataServerAvailable(ctx) {
+					return &auth.Status{
+						Authenticated: true,
+						Flow:          auth.FlowMetadata,
+						ClientID:      cfg.ImpersonateServiceAccount,
+						Claims: &auth.Claims{
+							Issuer: "https://accounts.google.com",
+							Name:   "GCE/GKE metadata server",
+						},
+						IdentityType: auth.IdentityTypeServicePrincipal,
+					}, nil
+				}
+
+				// 5. Ambient gcloud ADC fallback
+				if tokenErr := p.validateGcloudADCCredentials(ctx); tokenErr == nil {
+					return &auth.Status{
+						Authenticated: true,
+						Flow:          auth.FlowGcloudADC,
+						ClientID:      cfg.ImpersonateServiceAccount,
+						Claims: &auth.Claims{
+							Issuer: "https://accounts.google.com",
+							Name:   "gcloud ADC (application default credentials)",
+						},
+						IdentityType: auth.IdentityTypeUser,
+					}, nil
+				} else if !errors.Is(tokenErr, ErrNotAuthenticated) {
+					lgr := logr.FromContextOrDiscard(ctx)
+					lgr.V(1).Info("gcloud ADC credential validation failed", "error", tokenErr)
+					reason := "failed to validate gcloud ADC credentials"
+					var invalidErr *gcloudADCInvalidCredentialsError
+					if errors.As(tokenErr, &invalidErr) {
+						reason = "gcloud ADC credentials are invalid; run 'gcloud auth application-default login' to re-authenticate"
+					}
+					return &auth.Status{
+						Authenticated: false,
+						Flow:          auth.FlowGcloudADC,
+						Reason:        reason,
+					}, nil
+				}
+
+				return &auth.Status{Authenticated: false}, nil
+			}
+
+			var legacyErr *legacyMetadataError
+			if errors.As(credErr, &legacyErr) {
 				return &auth.Status{
-					Authenticated: true,
-					Flow:          auth.FlowMetadata,
-					ClientID:      cfg.ImpersonateServiceAccount,
-					Claims: &auth.Claims{
-						Issuer: "https://accounts.google.com",
-						Name:   "GCE/GKE metadata server",
-					},
-					IdentityType: auth.IdentityTypeServicePrincipal,
+					Authenticated: false,
+					Reason:        legacyErr.StatusReason(),
+				}, nil
+			}
+			if errors.Is(credErr, errLegacyMetadata) {
+				return &auth.Status{
+					Authenticated: false,
+					Reason:        "session metadata uses legacy format; " + p.formatLegacyReauthHint(ctx, ""),
 				}, nil
 			}
 
-			// 5. Ambient gcloud ADC fallback
-			if tokenErr := p.validateGcloudADCCredentials(ctx); tokenErr == nil {
+			if errors.Is(credErr, errInconsistentSession) {
+				return &auth.Status{
+					Authenticated: false,
+					Reason:        "stored session credentials are inconsistent",
+				}, nil
+			}
+			return &auth.Status{Authenticated: false}, nil //nolint:nilerr // treat corrupted metadata as not authenticated
+		}
+
+		status := &auth.Status{
+			Authenticated: true,
+			Claims:        metadata.Claims,
+			IdentityType:  auth.IdentityTypeUser,
+			Scopes:        metadata.Scopes,
+			Flow:          metadata.LastLoginFlow,
+		}
+
+		switch metadata.LastLoginFlow { //nolint:exhaustive // user flows default to IdentityTypeUser
+		case auth.FlowServicePrincipal, auth.FlowMetadata:
+			status.IdentityType = auth.IdentityTypeServicePrincipal
+		case auth.FlowWorkloadIdentity:
+			status.IdentityType = auth.IdentityTypeWorkloadIdentity
+		}
+
+		if !metadata.ExpiresAt.IsZero() {
+			status.ExpiresAt = metadata.ExpiresAt
+		}
+		if !metadata.LastRefresh.IsZero() {
+			status.LastRefresh = metadata.LastRefresh
+		}
+
+		if _, hasReqSettings := sdkplugin.RequestSettingsFromContext(ctx); hasReqSettings {
+			status.ClientID = cfg.ImpersonateServiceAccount
+		} else if cfg.ImpersonateServiceAccount != "" {
+			status.ClientID = cfg.ImpersonateServiceAccount
+		} else if sa := metadata.MetaString(MetaKeyImpersonateServiceAccount); sa != "" {
+			status.ClientID = sa
+		}
+
+		// Validate refresh-token-backed user sessions (checking cache first, then
+		// probing tokenEndpoint without deleting credentials or caching access tokens;
+		// any rotated refresh token is persisted so the session stays valid).
+		if hasRefresh {
+			updatedMeta, tokenErr := p.validateStoredRefreshToken(ctx, cfg, metadata)
+			if errors.Is(tokenErr, context.Canceled) || errors.Is(tokenErr, context.DeadlineExceeded) {
+				return nil, tokenErr
+			}
+			if errors.Is(tokenErr, errSessionChanged) {
+				if attempt+1 < maxStatusSessionAttempts {
+					continue
+				}
+				return &auth.Status{
+					Authenticated: false,
+					Reason:        "stored session changed concurrently; retry status check",
+				}, nil
+			}
+			if tokenErr != nil {
+				status.Authenticated = false
+				errMsg := tokenErr.Error()
+				var legacyErr *legacyMetadataError
+				switch {
+				case errors.As(tokenErr, &legacyErr):
+					status.Reason = legacyErr.StatusReason()
+				case errors.Is(tokenErr, errLegacyMetadata):
+					status.Reason = "session metadata uses legacy format; " + p.formatLegacyReauthHint(ctx, "")
+				case errors.Is(tokenErr, errInconsistentSession):
+					status.Reason = "stored session credentials are inconsistent"
+				case strings.Contains(errMsg, "invalid_rapt"):
+					status.Reason = "expired (RAPT policy)"
+				case strings.Contains(errMsg, "invalid_grant"),
+					errors.Is(tokenErr, ErrTokenExpired):
+					status.Reason = "expired or revoked"
+				default:
+					status.Reason = "token refresh failed"
+				}
+			} else if updatedMeta != nil {
+				if !updatedMeta.ExpiresAt.IsZero() {
+					status.ExpiresAt = updatedMeta.ExpiresAt
+				}
+				if !updatedMeta.LastRefresh.IsZero() {
+					status.LastRefresh = updatedMeta.LastRefresh
+				}
+			}
+		} else if isRefreshTokenFlow(metadata.LastLoginFlow) {
+			cached, tokenErr := p.findUsableCachedUserToken(ctx, metadata)
+			if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+				if errors.Is(changedErr, errSessionChanged) {
+					if attempt+1 < maxStatusSessionAttempts {
+						continue
+					}
+					return &auth.Status{
+						Authenticated: false,
+						Reason:        "stored session changed concurrently; retry status check",
+					}, nil
+				}
+				return nil, changedErr
+			}
+			if tokenErr != nil {
+				status.Authenticated = false
+				status.ExpiresAt = time.Time{}
+				if errors.Is(tokenErr, ErrNotAuthenticated) {
+					status.Reason = "expired or revoked"
+				} else {
+					status.Reason = "failed to inspect cached access token"
+				}
+			} else {
+				status.ExpiresAt = cached.ExpiresAt
+			}
+		} else if metadata.LastLoginFlow == auth.FlowGcloudADC {
+			creds, tokenErr := p.loadAndValidateGcloudADCCredentials(ctx)
+			if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+				if errors.Is(changedErr, errSessionChanged) {
+					if attempt+1 < maxStatusSessionAttempts {
+						continue
+					}
+					return &auth.Status{
+						Authenticated: false,
+						Reason:        "stored session changed concurrently; retry status check",
+					}, nil
+				}
+				return nil, changedErr
+			}
+			storedFP := metadata.MetaString(metaKeyCredentialFingerprint)
+			fingerprintMatches := creds != nil && storedFP != "" && storedFP == gcloudADCFingerprint(creds)
+			if tokenErr != nil {
+				if errors.Is(tokenErr, context.Canceled) || errors.Is(tokenErr, context.DeadlineExceeded) {
+					return nil, tokenErr
+				}
+				if !fingerprintMatches {
+					status.Claims = nil
+					status.Scopes = nil
+					status.ClientID = cfg.ImpersonateServiceAccount
+				}
+				status.Authenticated = false
+				status.Reason = "failed to validate gcloud ADC credentials"
+				var invalidErr *gcloudADCInvalidCredentialsError
+				if errors.As(tokenErr, &invalidErr) {
+					status.Reason = "gcloud ADC credentials are invalid; run 'gcloud auth application-default login' to re-authenticate"
+				}
+			} else if !fingerprintMatches {
 				return &auth.Status{
 					Authenticated: true,
 					Flow:          auth.FlowGcloudADC,
@@ -668,120 +892,16 @@ func (p *Plugin) GetStatus(ctx context.Context, handlerName string, req sdkplugi
 					},
 					IdentityType: auth.IdentityTypeUser,
 				}, nil
-			} else if !errors.Is(tokenErr, ErrNotAuthenticated) {
-				lgr := logr.FromContextOrDiscard(ctx)
-				lgr.V(1).Info("gcloud ADC credential validation failed", "error", tokenErr)
-				reason := "failed to validate gcloud ADC credentials"
-				var invalidErr *gcloudADCInvalidCredentialsError
-				if errors.As(tokenErr, &invalidErr) {
-					reason = "gcloud ADC credentials are invalid; run 'gcloud auth application-default login' to re-authenticate"
-				}
-				return &auth.Status{
-					Authenticated: false,
-					Flow:          auth.FlowGcloudADC,
-					Reason:        reason,
-				}, nil
-			}
-
-			return &auth.Status{Authenticated: false}, nil
-		}
-
-		if errors.Is(credErr, errInconsistentSession) {
-			return &auth.Status{
-				Authenticated: false,
-				Reason:        "stored session credentials are inconsistent",
-			}, nil
-		}
-		return &auth.Status{Authenticated: false}, nil //nolint:nilerr // treat corrupted metadata as not authenticated
-	}
-
-	status := &auth.Status{
-		Authenticated: true,
-		Claims:        metadata.Claims,
-		IdentityType:  auth.IdentityTypeUser,
-		Scopes:        metadata.Scopes,
-		Flow:          metadata.Flow,
-	}
-
-	switch metadata.Flow { //nolint:exhaustive // user flows default to IdentityTypeUser
-	case auth.FlowServicePrincipal, auth.FlowMetadata:
-		status.IdentityType = auth.IdentityTypeServicePrincipal
-	case auth.FlowWorkloadIdentity:
-		status.IdentityType = auth.IdentityTypeWorkloadIdentity
-	}
-
-	if !metadata.RefreshTokenExpiresAt.IsZero() {
-		status.ExpiresAt = metadata.RefreshTokenExpiresAt
-	}
-
-	if _, hasReqSettings := sdkplugin.RequestSettingsFromContext(ctx); hasReqSettings {
-		status.ClientID = cfg.ImpersonateServiceAccount
-	} else if cfg.ImpersonateServiceAccount != "" {
-		status.ClientID = cfg.ImpersonateServiceAccount
-	} else if metadata.ImpersonateServiceAccount != "" {
-		status.ClientID = metadata.ImpersonateServiceAccount
-	}
-
-	// Validate refresh-token-backed user sessions (checking cache first, then
-	// probing tokenEndpoint without deleting credentials or caching access tokens;
-	// any rotated refresh token is persisted so the session stays valid).
-	if hasRefresh {
-		if tokenErr := p.validateStoredRefreshToken(ctx, cfg, metadata); tokenErr != nil {
-			status.Authenticated = false
-			errMsg := tokenErr.Error()
-			switch {
-			case strings.Contains(errMsg, "invalid_rapt"):
-				status.Reason = "expired (RAPT policy)"
-			case strings.Contains(errMsg, "invalid_grant"),
-				errors.Is(tokenErr, ErrTokenExpired):
-				status.Reason = "expired or revoked"
-			default:
-				status.Reason = "token refresh failed"
 			}
 		}
-	} else if isRefreshTokenFlow(metadata.Flow) {
-		cached, tokenErr := p.findUsableCachedUserToken(ctx, metadata)
-		if tokenErr != nil {
-			status.Authenticated = false
-			status.ExpiresAt = time.Time{}
-			if errors.Is(tokenErr, ErrNotAuthenticated) {
-				status.Reason = "expired or revoked"
-			} else {
-				status.Reason = "failed to inspect cached access token"
-			}
-		} else {
-			status.ExpiresAt = cached.ExpiresAt
-		}
-	} else if metadata.Flow == auth.FlowGcloudADC {
-		creds, tokenErr := p.loadAndValidateGcloudADCCredentials(ctx)
-		fingerprintMatches := creds != nil && metadata.CredentialFingerprint != "" && metadata.CredentialFingerprint == gcloudADCFingerprint(creds)
-		if tokenErr != nil {
-			if !fingerprintMatches {
-				status.Claims = nil
-				status.Scopes = nil
-				status.ClientID = cfg.ImpersonateServiceAccount
-			}
-			status.Authenticated = false
-			status.Reason = "failed to validate gcloud ADC credentials"
-			var invalidErr *gcloudADCInvalidCredentialsError
-			if errors.As(tokenErr, &invalidErr) {
-				status.Reason = "gcloud ADC credentials are invalid; run 'gcloud auth application-default login' to re-authenticate"
-			}
-		} else if !fingerprintMatches {
-			return &auth.Status{
-				Authenticated: true,
-				Flow:          auth.FlowGcloudADC,
-				ClientID:      cfg.ImpersonateServiceAccount,
-				Claims: &auth.Claims{
-					Issuer: "https://accounts.google.com",
-					Name:   "gcloud ADC (application default credentials)",
-				},
-				IdentityType: auth.IdentityTypeUser,
-			}, nil
-		}
+
+		return status, nil
 	}
 
-	return status, nil
+	return &auth.Status{
+		Authenticated: false,
+		Reason:        "stored session changed concurrently; retry status check",
+	}, nil
 }
 
 // GetToken returns a valid access token, refreshing if necessary.
@@ -838,19 +958,33 @@ func (p *Plugin) resolveAndAcquireTokenWithMinValidFor(ctx context.Context, scop
 	}
 	ctx = withResolvedConfig(ctx, cfg)
 
-	sourceToken, sourceIdentity, err := p.acquireSourceTokenWithIdentity(ctx, scope, forceRefresh, minValidFor)
-	if err != nil {
-		if cfg.ImpersonateServiceAccount != "" {
-			return nil, fmt.Errorf("acquiring source token for impersonation: %w", err)
+	if cfg.ImpersonateServiceAccount == "" {
+		sourceToken, _, _, srcErr := p.acquireSourceTokenWithMeta(ctx, scope, forceRefresh, minValidFor)
+		return sourceToken, srcErr
+	}
+
+	for attempt := range maxStatusSessionAttempts {
+		sourceToken, sourceIdentity, sourceMeta, srcErr := p.acquireSourceTokenWithMeta(ctx, scope, forceRefresh, minValidFor)
+		if srcErr != nil {
+			return nil, fmt.Errorf("acquiring source token for impersonation: %w", srcErr)
 		}
-		return nil, err
+
+		impToken, impErr := p.getImpersonatedTokenWithSource(ctx, sourceToken, sourceIdentity, scope, forceRefresh, minValidFor)
+		if sourceMeta != nil {
+			if changedErr := p.recheckSessionChanged(ctx, sourceMeta); changedErr != nil {
+				if errors.Is(changedErr, errSessionChanged) {
+					if attempt+1 < maxStatusSessionAttempts {
+						continue
+					}
+					return nil, fmt.Errorf("acquiring source token for impersonation: %w: %w", ErrNotAuthenticated, errSessionChanged)
+				}
+				return nil, changedErr
+			}
+		}
+		return impToken, impErr
 	}
 
-	if cfg.ImpersonateServiceAccount != "" {
-		return p.getImpersonatedTokenWithSource(ctx, sourceToken, sourceIdentity, scope, forceRefresh, minValidFor)
-	}
-
-	return sourceToken, nil
+	return nil, fmt.Errorf("acquiring source token for impersonation: %w: %w", ErrNotAuthenticated, errSessionChanged)
 }
 
 // acquireSourceToken determines the appropriate credential source and acquires a token.
@@ -864,9 +998,14 @@ func (p *Plugin) acquireSourceTokenWithMinValidFor(ctx context.Context, scope st
 }
 
 func (p *Plugin) acquireSourceTokenWithIdentity(ctx context.Context, scope string, forceRefresh bool, minValidFor time.Duration) (*auth.Token, string, error) {
+	token, identity, _, err := p.acquireSourceTokenWithMeta(ctx, scope, forceRefresh, minValidFor)
+	return token, identity, err
+}
+
+func (p *Plugin) acquireSourceTokenWithMeta(ctx context.Context, scope string, forceRefresh bool, minValidFor time.Duration) (*auth.Token, string, *auth.HandlerMetadata, error) {
 	cfg, err := p.effectiveConfig(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	ctx = withResolvedConfig(ctx, cfg)
 
@@ -874,62 +1013,125 @@ func (p *Plugin) acquireSourceTokenWithIdentity(ctx context.Context, scope strin
 	if extCfg, wiErr := p.getExternalAccountConfigForConfig(cfg); wiErr == nil {
 		token, tokenErr := p.getWorkloadIdentityTokenForParsed(ctx, extCfg, scope, forceRefresh, minValidFor)
 		if tokenErr != nil {
-			return nil, "", tokenErr
+			return nil, "", nil, tokenErr
 		}
-		return token, workloadIdentityFingerprint(extCfg), nil
+		return token, workloadIdentityFingerprint(extCfg), nil, nil
 	} else if !errors.Is(wiErr, ErrNoWorkloadIdentityConfigured) {
-		return nil, "", fmt.Errorf("workload identity credentials error: %w", wiErr)
+		return nil, "", nil, fmt.Errorf("workload identity credentials error: %w", wiErr)
 	}
 
 	// 2. Service account key (fail closed on invalid explicit/configured file)
 	if saKey, saErr := p.getServiceAccountKeyForConfig(cfg); saErr == nil {
 		token, tokenErr := p.getServiceAccountTokenForKey(ctx, saKey, scope, forceRefresh, minValidFor)
 		if tokenErr != nil {
-			return nil, "", tokenErr
+			return nil, "", nil, tokenErr
 		}
-		return token, saKey.ClientEmail, nil
+		return token, saKey.ClientEmail, nil, nil
 	} else if !errors.Is(saErr, ErrNoServiceAccountConfigured) {
-		return nil, "", fmt.Errorf("service account credentials error: %w", saErr)
+		return nil, "", nil, fmt.Errorf("service account credentials error: %w", saErr)
 	}
 
 	// 3. Stored profile session (metadata, gcloud_adc, interactive, device_code).
 	// When a host secret store is available, only fall through to ambient
 	// GCE/gcloud credentials after confirming stored metadata is absent.
 	if p.hostClient(ctx) != nil {
-		metadata, _, hasRefresh, credErr := p.inspectStoredMetadataAndRefresh(ctx)
-		if credErr == nil && metadata != nil {
-			switch {
-			case metadata.Flow == auth.FlowMetadata:
-				token, tokenErr := p.getMetadataTokenWithMinValidFor(ctx, scope, forceRefresh, minValidFor)
-				return token, "", tokenErr
-			case metadata.Flow == auth.FlowGcloudADC:
-				return p.getGcloudADCTokenWithIdentity(ctx, scope, forceRefresh, minValidFor)
-			case hasRefresh || metadata.Flow == auth.FlowInteractive || metadata.Flow == auth.FlowDeviceCode:
-				return p.getStoredRefreshTokenWithIdentity(ctx, scope, forceRefresh, minValidFor)
-			default:
-				return nil, "", ErrNotAuthenticated
+		for attempt := range maxStatusSessionAttempts {
+			metadata, _, hasRefresh, credErr := p.inspectStoredMetadataAndRefresh(ctx)
+			if credErr != nil {
+				if !errors.Is(credErr, errMetadataNotFound) {
+					return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, credErr)
+				}
+				break
 			}
-		} else if credErr != nil && !errors.Is(credErr, errMetadataNotFound) {
-			return nil, "", fmt.Errorf("%w: %w", ErrNotAuthenticated, credErr)
+			if metadata == nil {
+				break
+			}
+
+			switch {
+			case metadata.LastLoginFlow == auth.FlowMetadata:
+				token, tokenErr := p.getMetadataTokenWithMinValidFor(ctx, scope, forceRefresh, minValidFor)
+				if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+					if errors.Is(changedErr, errSessionChanged) {
+						if attempt+1 < maxStatusSessionAttempts {
+							continue
+						}
+						return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, errSessionChanged)
+					}
+					return nil, "", nil, changedErr
+				}
+				return token, "", metadata, tokenErr
+			case metadata.LastLoginFlow == auth.FlowGcloudADC:
+				token, identity, tokenErr := p.getGcloudADCTokenWithIdentity(ctx, scope, forceRefresh, minValidFor)
+				if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+					if errors.Is(changedErr, errSessionChanged) {
+						if attempt+1 < maxStatusSessionAttempts {
+							continue
+						}
+						return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, errSessionChanged)
+					}
+					return nil, "", nil, changedErr
+				}
+				return token, identity, metadata, tokenErr
+			case hasRefresh || metadata.LastLoginFlow == auth.FlowInteractive || metadata.LastLoginFlow == auth.FlowDeviceCode:
+				token, identity, tokenErr := p.getStoredRefreshTokenWithIdentity(ctx, scope, forceRefresh, minValidFor)
+				if tokenErr != nil {
+					if errors.Is(tokenErr, errSessionChanged) {
+						if attempt+1 < maxStatusSessionAttempts {
+							continue
+						}
+						return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, errSessionChanged)
+					}
+					if !errors.Is(tokenErr, ErrTokenExpired) {
+						if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+							if errors.Is(changedErr, errSessionChanged) {
+								if attempt+1 < maxStatusSessionAttempts {
+									continue
+								}
+								return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, errSessionChanged)
+							}
+							return nil, "", nil, changedErr
+						}
+					}
+					return nil, "", nil, tokenErr
+				}
+				expectedMeta := metadata
+				if expectedMeta.SessionID == "" && token != nil && token.SessionID != "" {
+					metaCopy := *expectedMeta
+					metaCopy.SessionID = token.SessionID
+					expectedMeta = &metaCopy
+				}
+				if changedErr := p.recheckSessionChanged(ctx, expectedMeta); changedErr != nil {
+					if errors.Is(changedErr, errSessionChanged) {
+						if attempt+1 < maxStatusSessionAttempts {
+							continue
+						}
+						return nil, "", nil, fmt.Errorf("%w: %w", ErrNotAuthenticated, errSessionChanged)
+					}
+					return nil, "", nil, changedErr
+				}
+				return token, identity, expectedMeta, nil
+			default:
+				return nil, "", nil, ErrNotAuthenticated
+			}
 		}
 	}
 
 	// 4. Ambient GCE/GKE metadata server
 	if p.isMetadataServerAvailable(ctx) {
 		token, tokenErr := p.getMetadataTokenWithMinValidFor(ctx, scope, forceRefresh, minValidFor)
-		return token, "", tokenErr
+		return token, "", nil, tokenErr
 	}
 
 	// 5. Ambient gcloud ADC fallback (load credentials once so source identity is fixed before network I/O)
 	if creds, adcErr := LoadGcloudADCCredentials(); adcErr == nil {
 		token, tokenErr := p.getGcloudADCTokenForCreds(ctx, creds, scope, forceRefresh, minValidFor)
 		if tokenErr != nil {
-			return nil, "", tokenErr
+			return nil, "", nil, tokenErr
 		}
-		return token, gcloudADCSourceIdentity(creds), nil
+		return token, gcloudADCSourceIdentity(creds), nil, nil
 	}
 
-	return nil, "", ErrNotAuthenticated
+	return nil, "", nil, ErrNotAuthenticated
 }
 
 // ListCachedTokens returns information about cached tokens for ctx's profile.
@@ -949,21 +1151,70 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 
 	var results []*auth.CachedTokenInfo
 
-	// Refresh token (ADC browser / device code flow)
+	// Refresh token (ADC browser / device code flow, including legacy or orphaned tokens)
+	var unbackedUserMeta *auth.HandlerMetadata
 	if metadata, _, hasRefresh, inspectErr := p.inspectStoredMetadataAndRefreshUnlocked(ctx); inspectErr == nil && hasRefresh {
 		info := &auth.CachedTokenInfo{
 			Handler:   HandlerName,
 			TokenKind: "refresh",
 		}
 		if metadata != nil {
-			info.ExpiresAt = metadata.RefreshTokenExpiresAt
-			info.Flow = metadata.Flow
+			info.ExpiresAt = metadata.ExpiresAt
+			info.Flow = metadata.LastLoginFlow
 			info.SessionID = metadata.SessionID
 		}
 		if !info.ExpiresAt.IsZero() {
 			info.IsExpired = time.Now().After(info.ExpiresAt)
 		}
 		results = append(results, info)
+	} else if inspectErr == nil && metadata != nil && isRefreshTokenFlow(metadata.LastLoginFlow) {
+		unbackedUserMeta = metadata
+	} else if errors.Is(inspectErr, errLegacyMetadata) {
+		rawMeta, hasMeta, metaErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
+		if errors.Is(metaErr, context.Canceled) || errors.Is(metaErr, context.DeadlineExceeded) {
+			return nil, metaErr
+		}
+		legacyRT, hasLegacyRT, legacyErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixRefreshToken))
+		if errors.Is(legacyErr, context.Canceled) || errors.Is(legacyErr, context.DeadlineExceeded) {
+			return nil, legacyErr
+		}
+		if metaErr == nil && hasMeta {
+			var info *auth.CachedTokenInfo
+			if legacyErr == nil {
+				info = p.inspectLegacyRefreshTokenForListing(ctx, hostClient, rawMeta, legacyRT, hasLegacyRT)
+			}
+			if info != nil {
+				results = append(results, info)
+			} else {
+				results = append(results, &auth.CachedTokenInfo{
+					Handler:   HandlerName,
+					TokenKind: "refresh",
+					IsExpired: true,
+				})
+			}
+		} else if p.hasAnyStoredRefreshTokenUnlocked(ctx, hostClient) {
+			results = append(results, &auth.CachedTokenInfo{
+				Handler:   HandlerName,
+				TokenKind: "refresh",
+				IsExpired: true,
+			})
+		}
+	} else if errors.Is(inspectErr, context.Canceled) || errors.Is(inspectErr, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("inspecting stored session: %w", inspectErr)
+	} else if errors.Is(inspectErr, errCorruptMetadata) || errors.Is(inspectErr, errInconsistentSession) {
+		results = append(results, &auth.CachedTokenInfo{
+			Handler:   HandlerName,
+			TokenKind: "refresh",
+			IsExpired: true,
+		})
+	} else if errors.Is(inspectErr, errMetadataNotFound) {
+		if p.hasAnyStoredRefreshTokenUnlocked(ctx, hostClient) {
+			results = append(results, &auth.CachedTokenInfo{
+				Handler:   HandlerName,
+				TokenKind: "refresh",
+				IsExpired: true,
+			})
+		}
 	}
 
 	// Minted access tokens for this profile
@@ -971,9 +1222,35 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 	if listErr != nil {
 		return nil, fmt.Errorf("listing cached tokens: %w", listErr)
 	}
+	if unbackedUserMeta != nil && len(entries) == 0 {
+		results = append(results, &auth.CachedTokenInfo{
+			Handler:   HandlerName,
+			TokenKind: "refresh",
+			Flow:      unbackedUserMeta.LastLoginFlow,
+			SessionID: unbackedUserMeta.SessionID,
+			IsExpired: true,
+		})
+	}
 	results = append(results, entries...)
 
 	return results, nil
+}
+
+func (p *Plugin) hasAnyStoredRefreshTokenUnlocked(ctx context.Context, hostClient *sdkplugin.HostServiceClient) bool {
+	refreshKey := p.secretKey(ctx, secretSuffixRefreshToken)
+	if legacyRT, hasLegacyRT, legacyErr := hostClient.GetSecret(ctx, refreshKey); legacyErr == nil && hasLegacyRT && legacyRT != "" {
+		return true
+	}
+	names, listErr := hostClient.ListSecretsByPrefix(ctx, refreshKey+".")
+	if listErr != nil {
+		return false
+	}
+	for _, name := range names {
+		if verRT, hasVerRT, verErr := hostClient.GetSecret(ctx, name); verErr == nil && hasVerRT && verRT != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // PurgeExpiredTokens removes expired tokens from ctx's profile cache under the
@@ -1160,12 +1437,15 @@ func (p *Plugin) tokenCachePrefix(ctx context.Context) string {
 // findUsableCachedUserToken inspects the profile's token cache without minting
 // and returns a usable, session-matching access token for refresh-token-less
 // interactive or device-code sessions.
-func (p *Plugin) findUsableCachedUserToken(ctx context.Context, metadata *TokenMetadata) (*auth.Token, error) {
+func (p *Plugin) findUsableCachedUserToken(ctx context.Context, metadata *auth.HandlerMetadata) (*auth.Token, error) {
+	if metadata == nil || metadata.SessionID == "" {
+		return nil, ErrNotAuthenticated
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return nil, ErrNotAuthenticated
 	}
-	userFlow := metadata.Flow
+	userFlow := metadata.LastLoginFlow
 	if userFlow == "" {
 		userFlow = auth.FlowInteractive
 	}
@@ -1181,18 +1461,21 @@ func (p *Plugin) findUsableCachedUserToken(ctx context.Context, metadata *TokenM
 	if cached == nil || !cached.IsValidFor(DefaultMinValidFor) {
 		return nil, ErrNotAuthenticated
 	}
-	if metadata.SessionID != "" && cached.SessionID != metadata.SessionID {
+	if cached.SessionID != metadata.SessionID {
 		return nil, ErrNotAuthenticated
 	}
 	return cached, nil
 }
 
-func (p *Plugin) hasValidCachedSessionToken(ctx context.Context, metadata *TokenMetadata) bool {
+func (p *Plugin) hasValidCachedSessionToken(ctx context.Context, metadata *auth.HandlerMetadata) bool {
+	if metadata == nil || metadata.SessionID == "" {
+		return false
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return false
 	}
-	userFlow := metadata.Flow
+	userFlow := metadata.LastLoginFlow
 	if userFlow == "" {
 		userFlow = auth.FlowInteractive
 	}
@@ -1201,25 +1484,86 @@ func (p *Plugin) hasValidCachedSessionToken(ctx context.Context, metadata *Token
 		storedClientID = DefaultADCClientID
 	}
 	cacheKey := buildCacheKey(userFlow, fingerprintHash(storedClientID), "")
-	cached, cacheErr := cacheGetWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey)
-	if cacheErr != nil || cached == nil || !cached.IsValidFor(DefaultMinValidFor) {
+
+	mu := p.profileLock(ctx)
+	mu.RLock()
+	defer mu.RUnlock()
+
+	curMeta, _, _, curErr := p.inspectStoredMetadataAndRefreshUnlocked(ctx)
+	if curErr != nil || !sameMetadataSession(metadata, curMeta) {
 		return false
 	}
-	return cached.SessionID == "" || cached.SessionID == metadata.SessionID
+
+	cached, _, entryVersion, cacheErr := cacheGetEntryWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx), cacheKey)
+	if cacheErr != nil || cached == nil || !cached.IsValidFor(DefaultMinValidFor) || entryVersion < currentTokenCacheVersion {
+		return false
+	}
+	return cached.SessionID == metadata.SessionID
+}
+
+func sameMetadataSession(a, b *auth.HandlerMetadata) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.SessionID != "" || b.SessionID != "" {
+		return a.SessionID == b.SessionID
+	}
+	if a.MetaString(metaKeyRefreshTokenID) != b.MetaString(metaKeyRefreshTokenID) ||
+		a.MetaString(metaKeyRefreshTokenHash) != b.MetaString(metaKeyRefreshTokenHash) ||
+		metaBool(a, metaKeyNoRefreshToken) != metaBool(b, metaKeyNoRefreshToken) ||
+		a.MetaString(metaKeyCredentialFingerprint) != b.MetaString(metaKeyCredentialFingerprint) {
+		return false
+	}
+	if a.LastLoginFlow != b.LastLoginFlow ||
+		a.ClientID != b.ClientID ||
+		a.MetaString(MetaKeyImpersonateServiceAccount) != b.MetaString(MetaKeyImpersonateServiceAccount) ||
+		!slices.Equal(a.Scopes, b.Scopes) {
+		return false
+	}
+	switch {
+	case a.Claims == nil && b.Claims == nil:
+		return true
+	case a.Claims == nil || b.Claims == nil:
+		return false
+	default:
+		return a.Claims.Issuer == b.Claims.Issuer &&
+			a.Claims.Subject == b.Claims.Subject &&
+			a.Claims.Email == b.Claims.Email
+	}
+}
+
+func (p *Plugin) recheckSessionChanged(ctx context.Context, expected *auth.HandlerMetadata) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	latestMeta, _, _, err := p.inspectStoredMetadataAndRefresh(ctx)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return errSessionChanged
+	}
+	if !sameMetadataSession(expected, latestMeta) {
+		return errSessionChanged
+	}
+	return nil
 }
 
 // validateStoredRefreshToken checks whether a stored refresh-token session is
 // valid without deleting credentials or populating the access-token cache,
 // while serializing refresh-grant consumption with mintToken and safely
 // persisting any rotated refresh token returned by Google.
-func (p *Plugin) validateStoredRefreshToken(ctx context.Context, cfg *Config, metadata *TokenMetadata) error {
+func (p *Plugin) validateStoredRefreshToken(ctx context.Context, cfg *Config, metadata *auth.HandlerMetadata) (*auth.HandlerMetadata, error) {
 	if p.hasValidCachedSessionToken(ctx, metadata) {
-		return nil
+		return metadata, nil
 	}
 
 	unlock, err := p.acquireRefreshLock(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 
@@ -1227,24 +1571,27 @@ func (p *Plugin) validateStoredRefreshToken(ctx context.Context, cfg *Config, me
 	// completed by a concurrent refresh is observed before probing Google.
 	curMeta, curRT, curHasRefresh, credErr := p.inspectStoredMetadataAndRefresh(ctx)
 	if credErr != nil {
-		if errors.Is(credErr, errMetadataNotFound) {
-			return ErrTokenExpired
+		if isSessionReplacedInspectErr(credErr) {
+			return nil, errSessionChanged
 		}
-		return credErr
+		return nil, credErr
+	}
+	if !sameMetadataSession(metadata, curMeta) {
+		return nil, errSessionChanged
 	}
 	if !curHasRefresh || curRT == "" {
-		if curMeta != nil && isRefreshTokenFlow(curMeta.Flow) {
+		if curMeta != nil && isRefreshTokenFlow(curMeta.LastLoginFlow) {
 			if _, cacheErr := p.findUsableCachedUserToken(ctx, curMeta); cacheErr != nil {
-				return ErrTokenExpired
+				return nil, ErrTokenExpired
 			}
 		}
-		return nil
+		return curMeta, nil
 	}
 	metadata = curMeta
 	refreshToken := curRT
 
 	if p.hasValidCachedSessionToken(ctx, metadata) {
-		return nil
+		return metadata, nil
 	}
 
 	storedClientID := metadata.ClientID
@@ -1254,7 +1601,7 @@ func (p *Plugin) validateStoredRefreshToken(ctx context.Context, cfg *Config, me
 
 	httpClient, err := p.httpClientForConfig(ctx, cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var clientSecret string
@@ -1274,32 +1621,78 @@ func (p *Plugin) validateStoredRefreshToken(ctx context.Context, cfg *Config, me
 
 	resp, err := httpClient.PostForm(ctx, tokenEndpoint, data)
 	if err != nil {
-		return fmt.Errorf("token refresh failed: %w", err)
+		if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+			return nil, changedErr
+		}
+		return nil, fmt.Errorf("token refresh failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		var errResp TokenErrorResponse
 		_ = json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseBytes)).Decode(&errResp)
-		if errResp.Error == "invalid_grant" {
-			return fmt.Errorf("credentials expired or revoked (%s): %w", sanitizeControlChars(errResp.ErrorDescription), ErrTokenExpired)
+		if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+			return nil, changedErr
 		}
-		return fmt.Errorf("token refresh failed: %s - %s", sanitizeControlChars(errResp.Error), sanitizeControlChars(errResp.ErrorDescription))
+		if errResp.Error == "invalid_grant" {
+			return nil, fmt.Errorf("credentials expired or revoked (%s): %w", sanitizeControlChars(errResp.ErrorDescription), ErrTokenExpired)
+		}
+		return nil, fmt.Errorf("token refresh failed: %s - %s", sanitizeControlChars(errResp.Error), sanitizeControlChars(errResp.ErrorDescription))
 	}
 
 	var tokenResp TokenResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseBytes)).Decode(&tokenResp); err != nil {
-		return fmt.Errorf("failed to parse token response: %w", err)
+		if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+			return nil, changedErr
+		}
+		return nil, fmt.Errorf("failed to parse token response: %w", err)
 	}
 	if tokenResp.AccessToken == "" {
-		return fmt.Errorf("token refresh returned empty access_token")
+		if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+			return nil, changedErr
+		}
+		return nil, fmt.Errorf("token refresh returned empty access_token")
 	}
 	if tokenResp.RefreshToken != "" && tokenResp.RefreshToken != refreshToken {
-		if storeErr := p.storeRotatedCredentials(ctx, cfg, &tokenResp, metadata, refreshToken, storedClientID); storeErr != nil {
-			return fmt.Errorf("persisting rotated refresh token: %w", storeErr)
+		persistCtx, persistCancel := p.newCleanupContext(ctx)
+		committedSessionID, rotChanged, storeErr := p.storeRotatedCredentialsWithSession(persistCtx, cfg, &tokenResp, metadata, refreshToken, storedClientID)
+		persistCancel()
+		if storeErr != nil {
+			if changedErr := p.recheckSessionChanged(ctx, metadata); changedErr != nil {
+				return nil, changedErr
+			}
+			return nil, fmt.Errorf("persisting rotated refresh token: %w", storeErr)
+		}
+		if rotChanged {
+			return nil, errSessionChanged
+		}
+		if metadata.SessionID == "" && committedSessionID != "" {
+			metaCopy := *metadata
+			metaCopy.SessionID = committedSessionID
+			metadata = &metaCopy
 		}
 	}
-	return nil
+
+	afterMeta, _, afterHasRefresh, afterErr := p.inspectStoredMetadataAndRefresh(ctx)
+	if afterErr != nil {
+		if isSessionReplacedInspectErr(afterErr) {
+			return nil, errSessionChanged
+		}
+		return nil, afterErr
+	}
+	if !sameMetadataSession(metadata, afterMeta) {
+		return nil, errSessionChanged
+	}
+	if !afterHasRefresh {
+		if isRefreshTokenFlow(afterMeta.LastLoginFlow) {
+			if _, cacheErr := p.findUsableCachedUserToken(ctx, afterMeta); cacheErr != nil {
+				return nil, ErrTokenExpired
+			}
+			return afterMeta, nil
+		}
+		return nil, errSessionChanged
+	}
+	return afterMeta, nil
 }
 
 // fetchUserinfoClaims fetches claims from Google's userinfo endpoint.
