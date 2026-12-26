@@ -42,6 +42,9 @@ var errLegacyMetadata = errors.New("stored session metadata uses legacy format")
 // while an unlocked check or probe was in flight.
 var errSessionChanged = errors.New("stored session changed concurrently")
 
+// errCorruptMetadata indicates stored session metadata cannot be parsed as JSON.
+var errCorruptMetadata = errors.New("stored session metadata is corrupt")
+
 type legacyMetadataError struct {
 	hint string
 }
@@ -182,11 +185,12 @@ func (p *Plugin) formatLegacyReauthHint(ctx context.Context, raw string) string 
 	profile := auth.ProfileFromContext(ctx)
 	flowFlag := extractLegacyFlowFlag(raw)
 
-	if isPlainCommandToken(binaryName) && (profile == "" || isPlainCommandToken(profile)) {
-		cmdParts := []string{binaryName, "auth", "login", HandlerName}
-		if profile != "" {
-			cmdParts = append(cmdParts, "--profile", profile)
-		}
+	cliProfile := profile
+	if cliProfile == "" {
+		cliProfile = "default"
+	}
+	if isPlainCommandToken(binaryName) && isPlainCommandToken(cliProfile) {
+		cmdParts := []string{binaryName, "auth", "login", HandlerName, "--profile", cliProfile}
 		if flowFlag != "" {
 			cmdParts = append(cmdParts, "--flow", flowFlag)
 			return fmt.Sprintf("run '%s' to re-authenticate", strings.Join(cmdParts, " "))
@@ -194,21 +198,45 @@ func (p *Plugin) formatLegacyReauthHint(ctx context.Context, raw string) string 
 		return fmt.Sprintf("run '%s' with the desired --flow to re-authenticate", strings.Join(cmdParts, " "))
 	}
 
-	if profile != "" && flowFlag != "" {
-		return fmt.Sprintf("re-authenticate profile %s using flow %q", strconv.Quote(sanitizeControlChars(profile)), flowFlag)
-	}
+	displayProfile := `"default"`
 	if profile != "" {
-		return fmt.Sprintf("re-authenticate profile %s using the previous login flow", strconv.Quote(sanitizeControlChars(profile)))
+		displayProfile = strconv.Quote(sanitizeControlChars(profile))
 	}
 	if flowFlag != "" {
-		return fmt.Sprintf("re-authenticate using flow %q", flowFlag)
+		return fmt.Sprintf("re-authenticate profile %s using flow %q", displayProfile, flowFlag)
 	}
-	return "re-authenticate using the previous login flow"
+	return fmt.Sprintf("re-authenticate profile %s using the previous login flow", displayProfile)
+}
+
+var canonicalMetadataMarkerKeys = []string{
+	"metadata",
+	"lastLoginFlow",
+	"lastRefresh",
+	"expiresAt",
+}
+
+func hasCanonicalMetadataMarker(rawMap map[string]any) bool {
+	for _, key := range canonicalMetadataMarkerKeys {
+		if _, present := rawMap[key]; present {
+			return true
+		}
+	}
+	return false
+}
+
+func isSessionReplacedInspectErr(err error) bool {
+	return errors.Is(err, errMetadataNotFound) ||
+		errors.Is(err, errLegacyMetadata) ||
+		errors.Is(err, errInconsistentSession) ||
+		errors.Is(err, errCorruptMetadata)
 }
 
 func (p *Plugin) inspectLegacyRefreshTokenForLogout(ctx context.Context, hostClient *sdkplugin.HostServiceClient, raw, fallbackLegacyRT string, hasFallbackLegacyRT bool) string {
 	var rawMap map[string]any
-	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil || rawMap == nil {
+		return ""
+	}
+	if hasCanonicalMetadataMarker(rawMap) {
 		return ""
 	}
 	strField := func(key string) (string, bool) {
@@ -247,21 +275,18 @@ func (p *Plugin) inspectLegacyRefreshTokenForLogout(ctx context.Context, hostCli
 	if effectiveFlow == "" {
 		effectiveFlow = auth.Flow(rawLoginFlow)
 	}
-	if effectiveFlow != "" && effectiveFlow != auth.FlowInteractive && effectiveFlow != auth.FlowDeviceCode {
+	if effectiveFlow != auth.FlowInteractive && effectiveFlow != auth.FlowDeviceCode {
 		return ""
 	}
 
 	var rt string
 	if revID != "" {
 		verRT, verFound, verErr := hostClient.GetSecret(ctx, p.versionedRefreshKey(ctx, revID))
-		if verErr != nil {
+		if verErr != nil || !verFound || verRT == "" {
 			return ""
 		}
-		if verFound && verRT != "" {
-			rt = verRT
-		}
-	}
-	if rt == "" && hasFallbackLegacyRT && fallbackLegacyRT != "" {
+		rt = verRT
+	} else if hasFallbackLegacyRT && fallbackLegacyRT != "" {
 		rt = fallbackLegacyRT
 	}
 	if expectedHash != "" {
@@ -272,13 +297,70 @@ func (p *Plugin) inspectLegacyRefreshTokenForLogout(ctx context.Context, hostCli
 	return rt
 }
 
+func (p *Plugin) inspectLegacyRefreshTokenForListing(ctx context.Context, hostClient *sdkplugin.HostServiceClient, raw, fallbackLegacyRT string, hasFallbackLegacyRT bool) *auth.CachedTokenInfo {
+	if rt := p.inspectLegacyRefreshTokenForLogout(ctx, hostClient, raw, fallbackLegacyRT, hasFallbackLegacyRT); rt == "" {
+		return nil
+	}
+	var legacy struct {
+		Flow                  string    `json:"flow"`
+		LoginFlow             string    `json:"loginFlow"`
+		SessionID             string    `json:"sessionId"`
+		RefreshTokenExpiresAt time.Time `json:"refreshTokenExpiresAt"`
+		ExpiresAt             time.Time `json:"expiresAt"`
+	}
+	_ = json.Unmarshal([]byte(raw), &legacy)
+	flow := auth.Flow(legacy.Flow)
+	if flow == "" {
+		flow = auth.Flow(legacy.LoginFlow)
+	}
+	expiresAt := legacy.RefreshTokenExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = legacy.ExpiresAt
+	}
+	return &auth.CachedTokenInfo{
+		Handler:   HandlerName,
+		TokenKind: "refresh",
+		Flow:      flow,
+		SessionID: legacy.SessionID,
+		ExpiresAt: expiresAt,
+		IsExpired: true,
+	}
+}
+
+func isSupportedGCPFlow(flow auth.Flow) bool {
+	switch flow {
+	case auth.FlowInteractive,
+		auth.FlowDeviceCode,
+		auth.FlowServicePrincipal,
+		auth.FlowWorkloadIdentity,
+		auth.FlowMetadata,
+		auth.FlowGcloudADC:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *Plugin) parseMetadata(ctx context.Context, raw string) (*auth.HandlerMetadata, error) {
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
+		return nil, fmt.Errorf("%w: %w", errCorruptMetadata, err)
+	}
+	if rawMap == nil {
+		return nil, fmt.Errorf("%w: metadata is null", errCorruptMetadata)
+	}
 	var metadata auth.HandlerMetadata
 	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal metadata: %w", err)
+		return nil, fmt.Errorf("%w: %w", errCorruptMetadata, err)
 	}
 	if metadata.LastLoginFlow == "" {
+		if hasCanonicalMetadataMarker(rawMap) {
+			return nil, fmt.Errorf("%w: missing lastLoginFlow", errInconsistentSession)
+		}
 		return nil, &legacyMetadataError{hint: p.formatLegacyReauthHint(ctx, raw)}
+	}
+	if !isSupportedGCPFlow(metadata.LastLoginFlow) {
+		return nil, fmt.Errorf("%w: unsupported flow %q", errInconsistentSession, metadata.LastLoginFlow)
 	}
 	if err := validateMetadataTypes(&metadata); err != nil {
 		return nil, err
@@ -326,14 +408,18 @@ func fingerprintHash(value string) string {
 	return hex.EncodeToString(h[:8])
 }
 
-func (p *Plugin) newCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+func (p *Plugin) cleanupTimeoutDuration() time.Duration {
 	p.mu.RLock()
 	timeout := p.cleanupTimeout
 	p.mu.RUnlock()
 	if timeout <= 0 {
-		timeout = defaultCredentialCleanupTimeout
+		return defaultCredentialCleanupTimeout
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	return timeout
+}
+
+func (p *Plugin) newCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), p.cleanupTimeoutDuration())
 }
 
 func (p *Plugin) versionedRefreshKey(ctx context.Context, revID string) string {
@@ -407,9 +493,14 @@ func (p *Plugin) matchesSessionRevisionLocked(ctx context.Context, hostClient *s
 // (or legacy stored refresh token) still match the active session, preserving
 // the session's Project and ImpersonateServiceAccount metadata fields.
 func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, tokenResp *TokenResponse, expectedMeta *auth.HandlerMetadata, expectedRefreshToken string, clientID string) error {
+	_, _, err := p.storeRotatedCredentialsWithSession(ctx, cfg, tokenResp, expectedMeta, expectedRefreshToken, clientID)
+	return err
+}
+
+func (p *Plugin) storeRotatedCredentialsWithSession(ctx context.Context, cfg *Config, tokenResp *TokenResponse, expectedMeta *auth.HandlerMetadata, expectedRefreshToken string, clientID string) (string, bool, error) {
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
-		return fmt.Errorf("host service not available")
+		return "", false, fmt.Errorf("host service not available")
 	}
 
 	mu := p.profileLock(ctx)
@@ -418,21 +509,24 @@ func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, token
 
 	curMetaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
 	if err != nil {
-		return fmt.Errorf("failed to inspect current session metadata: %w", err)
+		return "", false, fmt.Errorf("failed to inspect current session metadata: %w", err)
 	}
 	if !found {
-		return nil
+		return "", true, nil
 	}
 	curMeta, parseErr := p.parseMetadata(ctx, curMetaRaw)
 	if parseErr != nil {
-		if errors.Is(parseErr, errLegacyMetadata) {
-			return nil
+		if isSessionReplacedInspectErr(parseErr) {
+			return "", true, nil
 		}
-		return fmt.Errorf("failed to parse current session metadata: %w", parseErr)
+		return "", false, fmt.Errorf("failed to parse current session metadata: %w", parseErr)
 	}
 	matches, matchErr := p.matchesSessionRevisionLocked(ctx, hostClient, curMeta, expectedMeta, expectedRefreshToken)
-	if matchErr != nil || !matches {
-		return matchErr
+	if matchErr != nil {
+		return "", false, matchErr
+	}
+	if !matches {
+		return "", true, nil
 	}
 
 	preservedCfg := DefaultConfig()
@@ -442,8 +536,8 @@ func (p *Plugin) storeRotatedCredentials(ctx context.Context, cfg *Config, token
 	preservedCfg.Project = expectedMeta.MetaString(MetaKeyProject)
 	preservedCfg.ImpersonateServiceAccount = expectedMeta.MetaString(MetaKeyImpersonateServiceAccount)
 
-	_, err = p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.LastLoginFlow, expectedMeta.Scopes, metaBool(expectedMeta, metaKeyScopesVerified), expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
-	return err
+	committedSessionID, err := p.storeCredentialsLockedWithSeedAndHook(ctx, preservedCfg, tokenResp, expectedMeta.LastLoginFlow, expectedMeta.Scopes, metaBool(expectedMeta, metaKeyScopesVerified), expectedMeta.SessionID, clientID, expectedMeta.Claims, true, false, "", nil, nil)
+	return committedSessionID, false, err
 }
 
 // touchSessionLastRefresh records refreshedAt on the active session's metadata
@@ -465,16 +559,19 @@ func (p *Plugin) touchSessionLastRefresh(ctx context.Context, expectedMeta *auth
 		return
 	}
 
-	metadataKey := p.secretKey(ctx, secretSuffixMetadata)
-	curMetaRaw, found, err := hostClient.GetSecret(ctx, metadataKey)
+	touchCtx, touchCancel := context.WithTimeout(ctx, p.cleanupTimeoutDuration())
+	defer touchCancel()
+
+	metadataKey := p.secretKey(touchCtx, secretSuffixMetadata)
+	curMetaRaw, found, err := hostClient.GetSecret(touchCtx, metadataKey)
 	if err != nil || !found {
 		return
 	}
-	curMeta, parseErr := p.parseMetadata(ctx, curMetaRaw)
+	curMeta, parseErr := p.parseMetadata(touchCtx, curMetaRaw)
 	if parseErr != nil {
 		return
 	}
-	matches, matchErr := p.matchesSessionRevisionLocked(ctx, hostClient, curMeta, expectedMeta, expectedRefreshToken)
+	matches, matchErr := p.matchesSessionRevisionLocked(touchCtx, hostClient, curMeta, expectedMeta, expectedRefreshToken)
 	if matchErr != nil || !matches {
 		return
 	}
@@ -486,8 +583,6 @@ func (p *Plugin) touchSessionLastRefresh(ctx context.Context, expectedMeta *auth
 	if marshalErr != nil {
 		return
 	}
-	touchCtx, touchCancel := p.newCleanupContext(ctx)
-	defer touchCancel()
 	if setErr := hostClient.SetSecret(touchCtx, metadataKey, string(rawBytes)); setErr != nil {
 		logr.FromContextOrDiscard(ctx).V(1).Info("warning: failed to update session lastRefresh", "error", setErr)
 	}
@@ -728,9 +823,9 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			reconcileCancel()
 		}
 
-		// 3. Best-effort mirror to legacyRefreshKey under a bounded context so a
-		// stalled host never blocks Login or callback settlement indefinitely.
-		mirrorCtx, mirrorCancel := p.newCleanupContext(ctx)
+		// 3. Best-effort mirror to legacyRefreshKey bounded by cleanupTimeout while
+		// still honoring caller cancellation so Login aborts promptly if canceled.
+		mirrorCtx, mirrorCancel := context.WithTimeout(ctx, p.cleanupTimeoutDuration())
 		if err := hostClient.SetSecret(mirrorCtx, legacyRefreshKey, tokenResp.RefreshToken); err != nil {
 			lgr.V(1).Info("warning: failed to mirror refresh token to legacy secret key", "error", err)
 		}
@@ -740,7 +835,7 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 		// any write rolls back cleanly before stale cache entries or prior
 		// refresh-token revisions are deleted.
 		if hasInitialSeed {
-			seedCtx, seedCancel := p.newCleanupContext(ctx)
+			seedCtx, seedCancel := context.WithTimeout(ctx, p.cleanupTimeoutDuration())
 			if seedErr := hostClient.SetSecret(seedCtx, seedFullKey, seedRaw); seedErr != nil {
 				lgr.V(1).Info("failed to seed initial access token", "error", seedErr)
 			} else {
@@ -1008,12 +1103,11 @@ func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*
 		if verErr != nil {
 			return nil, "", false, verErr
 		}
-		if verFound && verRT != "" {
-			refreshToken = verRT
+		if !verFound || verRT == "" {
+			return nil, "", false, errInconsistentSession
 		}
-	}
-
-	if refreshToken == "" {
+		refreshToken = verRT
+	} else {
 		legacyRT, legacyFound, legacyErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixRefreshToken))
 		if legacyErr != nil {
 			return nil, "", false, legacyErr
@@ -1126,6 +1220,20 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 			}
 			storedFP := curMeta.MetaString(metaKeyCredentialFingerprint)
 			if curMeta.SessionID != "" && (curMeta.LastLoginFlow != auth.FlowGcloudADC || (storedFP != "" && storedFP == credentialFingerprint)) {
+				return
+			}
+		}
+	} else {
+		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
+		if err != nil {
+			return
+		}
+		if found && metaRaw != "" {
+			curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
+			if parseErr != nil {
+				return
+			}
+			if curMeta.SessionID != "" || (token.Flow != "" && curMeta.LastLoginFlow != token.Flow) {
 				return
 			}
 		}

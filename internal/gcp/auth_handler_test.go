@@ -1402,6 +1402,31 @@ func TestLegacyLogout_HonorsSessionBindingsBeforeRevocation(t *testing.T) {
 			legacyMetadata: `{"claims":{"email":"user@example.com"},"flow":"interactive","noRefreshToken":"true","sessionId":"sess-bad-type"}`,
 			legacyMirrorRT: "stale-rt",
 		},
+		{
+			name:           "partial canonical metadata with nested noRefreshToken skips stale mirror revocation",
+			legacyMetadata: `{"claims":{"email":"bob@example.com"},"metadata":{"noRefreshToken":true},"sessionId":"bob-canonical"}`,
+			legacyMirrorRT: "stale-rt",
+		},
+		{
+			name:           "partial canonical expiresAt metadata skips stale mirror revocation",
+			legacyMetadata: `{"expiresAt":"2099-01-01T00:00:00Z","sessionId":"sp-canonical"}`,
+			legacyMirrorRT: "stale-rt",
+		},
+		{
+			name:           "empty object skips stale mirror revocation",
+			legacyMetadata: `{}`,
+			legacyMirrorRT: "stale-rt",
+		},
+		{
+			name:           "null metadata skips stale mirror revocation",
+			legacyMetadata: `null`,
+			legacyMirrorRT: "stale-rt",
+		},
+		{
+			name:           "missing versioned token does not fall back to stale unversioned mirror",
+			legacyMetadata: `{"flow":"interactive","refreshTokenId":"rev-missing"}`,
+			legacyMirrorRT: "stale-other-rt",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1441,6 +1466,12 @@ func TestLegacyReauthHints_PreserveProfileAndFlowSafely(t *testing.T) {
 		_, err = p.GetToken(workCtx, HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
 		require.ErrorIs(t, err, ErrNotAuthenticated)
 		assert.Contains(t, err.Error(), "scafctl auth login gcp --profile work --flow device-code")
+
+		fake.secrets[SecretKeyMetadata] = `{"flow":"interactive"}`
+		defaultSt, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, defaultSt.Authenticated)
+		assert.Contains(t, defaultSt.Reason, "run 'scafctl auth login gcp --profile default --flow interactive' to re-authenticate")
 	})
 
 	t.Run("missing flow omits --flow value and prompts user to specify desired flow", func(t *testing.T) {
@@ -1452,7 +1483,7 @@ func TestLegacyReauthHints_PreserveProfileAndFlowSafely(t *testing.T) {
 		st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
 		require.NoError(t, err)
 		assert.False(t, st.Authenticated)
-		assert.Contains(t, st.Reason, "run 'scafctl auth login gcp' with the desired --flow")
+		assert.Contains(t, st.Reason, "run 'scafctl auth login gcp --profile default' with the desired --flow")
 	})
 
 	t.Run("unsafe profile suppresses runnable shell command", func(t *testing.T) {
@@ -1780,6 +1811,130 @@ func TestGetStatus_ConcurrentErrorAndLogoutRetry(t *testing.T) {
 		assert.Equal(t, "stored session changed concurrently; retry status check", st.Reason)
 		assert.Equal(t, 2, calls)
 	})
+
+	t.Run("replacement during error body decode retries and returns replacement session", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-decode",
+			ExpiresAt:     time.Now().Add(24 * time.Hour),
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-decode")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-decode"))
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-decode"] = "rt-alice-decode"
+
+		bodyReadStarted := make(chan struct{})
+		releaseBodyRead := make(chan struct{})
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				payload := strings.NewReader(`{"error":"invalid_grant","error_description":"revoked old session"}`)
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     make(http.Header),
+					Body: &blockingReadCloser{
+						onRead: func(b []byte) (int, error) {
+							select {
+							case <-bodyReadStarted:
+							default:
+								close(bodyReadStarted)
+							}
+							<-releaseBodyRead
+							return payload.Read(b)
+						},
+					},
+				}, nil
+			},
+		}
+
+		statusCh := make(chan *auth.Status, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+			statusCh <- st
+			errCh <- stErr
+		}()
+
+		<-bodyReadStarted
+		_, err = p.storeCredentialsAndSeedToken(
+			context.Background(),
+			DefaultConfig(),
+			&TokenResponse{AccessToken: "bob-at", RefreshToken: "rt-bob", TokenType: "Bearer", ExpiresIn: 3600},
+			auth.FlowInteractive,
+			[]string{"openid"},
+			"sess-bob-decode",
+			DefaultADCClientID,
+			&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+			buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+			&auth.Token{AccessToken: "bob-at", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+		)
+		require.NoError(t, err)
+		close(releaseBodyRead)
+
+		require.NoError(t, <-errCh)
+		st := <-statusCh
+		require.True(t, st.Authenticated)
+		require.NotNil(t, st.Claims)
+		assert.Equal(t, "bob@example.com", st.Claims.Email)
+	})
+}
+
+type blockingReadCloser struct {
+	onRead func([]byte) (int, error)
+}
+
+func (b *blockingReadCloser) Read(p []byte) (int, error) {
+	return b.onRead(p)
+}
+
+func (b *blockingReadCloser) Close() error {
+	return nil
+}
+
+func TestTouchSessionLastRefresh_RespectsCanceledContext(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+	p.cleanupTimeout = 5 * time.Second
+
+	sessMeta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "user@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-cancel-touch",
+	}
+	setMetaString(sessMeta, metaKeyRefreshTokenID, "rev-cancel")
+	setMetaString(sessMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-cancel"))
+	raw, err := json.Marshal(sessMeta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(raw)
+	fake.secrets[SecretKeyRefreshToken+".rev-cancel"] = "rt-cancel"
+
+	setEntered := make(chan struct{})
+	fake.setSecretFunc = func(callCtx context.Context, _ string, _ string) error {
+		close(setEntered)
+		<-callCtx.Done()
+		return callCtx.Err()
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		p.touchSessionLastRefresh(reqCtx, sessMeta, "rt-cancel", time.Now())
+		close(done)
+	}()
+
+	<-setEntered
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("touchSessionLastRefresh did not unblock promptly when caller context was canceled")
+	}
 }
 
 func TestTouchSessionLastRefresh_SkipsSupersededSession(t *testing.T) {
@@ -1855,6 +2010,604 @@ func TestHelpers_SameMetadataSessionAndFlowFlags(t *testing.T) {
 
 	p, _, _ := newTestPlugin(t)
 	p.cfg.BinaryName = "scafctl;id"
-	assert.Equal(t, `re-authenticate using flow "interactive"`, p.formatLegacyReauthHint(context.Background(), `{"flow":"interactive"}`))
-	assert.Equal(t, "re-authenticate using the previous login flow", p.formatLegacyReauthHint(context.Background(), `{}`))
+	assert.Equal(t, `re-authenticate profile "default" using flow "interactive"`, p.formatLegacyReauthHint(context.Background(), `{"flow":"interactive"}`))
+	assert.Equal(t, `re-authenticate profile "default" using the previous login flow`, p.formatLegacyReauthHint(context.Background(), `{}`))
+}
+
+func TestListCachedTokens_IncludesLegacyAndOrphanedRefreshTokens(t *testing.T) {
+	t.Run("legacy interactive metadata includes refresh entry for host logout", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		fake.secrets[SecretKeyMetadata] = `{"claims":{"email":"user@example.com"},"flow":"interactive","refreshTokenExpiresAt":"2099-01-01T00:00:00Z","sessionId":"legacy-sess-1","refreshTokenId":"rev-legacy"}`
+		fake.secrets[SecretKeyRefreshToken+".rev-legacy"] = "legacy-rt"
+
+		tokens, err := p.ListCachedTokens(context.Background(), HandlerName)
+		require.NoError(t, err)
+		require.Len(t, tokens, 1)
+		assert.Equal(t, "refresh", tokens[0].TokenKind)
+		assert.Equal(t, auth.FlowInteractive, tokens[0].Flow)
+		assert.Equal(t, "legacy-sess-1", tokens[0].SessionID)
+		assert.True(t, tokens[0].IsExpired)
+	})
+
+	t.Run("orphaned unversioned refresh token without metadata is listed", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		fake.secrets[SecretKeyRefreshToken] = "orphan-rt"
+
+		tokens, err := p.ListCachedTokens(context.Background(), HandlerName)
+		require.NoError(t, err)
+		require.Len(t, tokens, 1)
+		assert.Equal(t, "refresh", tokens[0].TokenKind)
+		assert.True(t, tokens[0].IsExpired)
+	})
+
+	t.Run("legacy noRefreshToken metadata with stale mirror does not list refresh entry", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		fake.secrets[SecretKeyMetadata] = `{"flow":"interactive","noRefreshToken":true,"sessionId":"no-rt"}`
+		fake.secrets[SecretKeyRefreshToken] = "stale-mirror-rt"
+
+		tokens, err := p.ListCachedTokens(context.Background(), HandlerName)
+		require.NoError(t, err)
+		assert.Empty(t, tokens)
+	})
+}
+
+func TestParseMetadata_RejectsUnsupportedFlowAndMissingVersionedToken(t *testing.T) {
+	t.Run("unsupported lastLoginFlow fails GetStatus and GetToken instead of reporting authenticated", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		for _, flow := range []string{"device-code", "pat"} {
+			fake.secrets[SecretKeyMetadata] = `{"lastLoginFlow":"` + flow + `","sessionId":"sess-bad-flow"}`
+
+			st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+			require.NoError(t, err)
+			assert.False(t, st.Authenticated, "flow %q must not report authenticated", flow)
+			assert.Equal(t, "stored session credentials are inconsistent", st.Reason)
+
+			_, err = p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+			require.ErrorIs(t, err, ErrNotAuthenticated)
+		}
+	})
+
+	t.Run("missing versioned refresh token fails closed without reading unversioned mirror", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		fake.secrets[SecretKeyMetadata] = `{"lastLoginFlow":"interactive","sessionId":"sess-missing-rev","metadata":{"refreshTokenId":"rev-missing"}}`
+		fake.secrets[SecretKeyRefreshToken] = "stale-unversioned-rt"
+
+		_, _, _, err := p.inspectStoredMetadataAndRefresh(context.Background())
+		require.ErrorIs(t, err, errInconsistentSession)
+	})
+}
+
+func TestGetStatus_GcloudADCConcurrentReplacementAndExhaustion(t *testing.T) {
+	setupGcloudADC := func(t *testing.T) (string, *GcloudADCCredentials) {
+		t.Helper()
+		adcDir := t.TempDir()
+		t.Setenv(EnvCloudSDKConfig, adcDir)
+		creds := &GcloudADCCredentials{
+			ClientID:     DefaultADCClientID,
+			ClientSecret: DefaultADCClientSecret,
+			RefreshToken: "adc-rt",
+			Type:         "authorized_user",
+		}
+		adcBytes, err := json.Marshal(creds)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(adcDir, "application_default_credentials.json"), adcBytes, 0o600))
+		return gcloudADCFingerprint(creds), creds
+	}
+
+	t.Run("replacement during gcloud ADC probe retries and returns replacement session", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		fp, _ := setupGcloudADC(t)
+		p, fake, _ := newTestPlugin(t)
+
+		adcMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "adc@example.com"},
+			LastLoginFlow: auth.FlowGcloudADC,
+			SessionID:     "sess-adc",
+		}
+		setMetaString(&adcMeta, metaKeyCredentialFingerprint, fp)
+		rawADC, err := json.Marshal(adcMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawADC)
+
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				close(probeEntered)
+				<-releaseProbe
+				return jsonHTTPResponse(http.StatusBadRequest, TokenErrorResponse{Error: "invalid_grant"}), nil
+			},
+		}
+
+		statusCh := make(chan *auth.Status, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+			statusCh <- st
+			errCh <- stErr
+		}()
+
+		<-probeEntered
+		_, err = p.storeCredentialsAndSeedToken(
+			context.Background(),
+			DefaultConfig(),
+			&TokenResponse{AccessToken: "bob-at", RefreshToken: "rt-bob", TokenType: "Bearer", ExpiresIn: 3600},
+			auth.FlowInteractive,
+			[]string{"openid"},
+			"sess-bob-adc",
+			DefaultADCClientID,
+			&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+			buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+			&auth.Token{AccessToken: "bob-at", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+		)
+		require.NoError(t, err)
+		close(releaseProbe)
+
+		require.NoError(t, <-errCh)
+		st := <-statusCh
+		require.True(t, st.Authenticated)
+		require.NotNil(t, st.Claims)
+		assert.Equal(t, "bob@example.com", st.Claims.Email)
+	})
+
+	t.Run("repeated concurrent session replacement during gcloud ADC probe exhausts retries cleanly", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		fp, _ := setupGcloudADC(t)
+		p, fake, _ := newTestPlugin(t)
+
+		writeADC := func(email string) {
+			md := auth.HandlerMetadata{
+				Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: email},
+				LastLoginFlow: auth.FlowGcloudADC,
+				SessionID:     email,
+			}
+			setMetaString(&md, metaKeyCredentialFingerprint, fp)
+			raw, marshalErr := json.Marshal(md)
+			require.NoError(t, marshalErr)
+			fake.mu.Lock()
+			fake.secrets[SecretKeyMetadata] = string(raw)
+			fake.mu.Unlock()
+		}
+		writeADC("adc-1@example.com")
+
+		var calls int
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					writeADC("adc-2@example.com")
+				} else {
+					writeADC("adc-3@example.com")
+				}
+				return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "at", TokenType: "Bearer", ExpiresIn: 3600}), nil
+			},
+		}
+
+		st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, st.Authenticated)
+		assert.Equal(t, "stored session changed concurrently; retry status check", st.Reason)
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestGetStatus_RefreshTokenLessConcurrentReplacement(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+
+	noRTMeta := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-nort-alice",
+		ExpiresAt:     time.Now().Add(time.Hour),
+	}
+	setMetaBool(&noRTMeta, metaKeyNoRefreshToken, true)
+	rawA, err := json.Marshal(noRTMeta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(rawA)
+
+	getEntered := make(chan struct{})
+	releaseGet := make(chan struct{})
+	cacheKey := buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), "")
+	fake.getSecretFunc = func(_ context.Context, name string) error {
+		if name == SecretKeyTokenPrefix+cacheKey {
+			select {
+			case <-getEntered:
+			default:
+				close(getEntered)
+				<-releaseGet
+			}
+		}
+		return nil
+	}
+
+	statusCh := make(chan *auth.Status, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		statusCh <- st
+		errCh <- stErr
+	}()
+
+	<-getEntered
+	_, err = p.storeCredentialsAndSeedToken(
+		context.Background(),
+		DefaultConfig(),
+		&TokenResponse{AccessToken: "bob-at", RefreshToken: "rt-bob", TokenType: "Bearer", ExpiresIn: 3600},
+		auth.FlowInteractive,
+		[]string{"openid"},
+		"sess-bob-nort",
+		DefaultADCClientID,
+		&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+		cacheKey,
+		&auth.Token{AccessToken: "bob-at", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+	)
+	require.NoError(t, err)
+	close(releaseGet)
+
+	require.NoError(t, <-errCh)
+	st := <-statusCh
+	require.True(t, st.Authenticated)
+	require.NotNil(t, st.Claims)
+	assert.Equal(t, "bob@example.com", st.Claims.Email)
+}
+
+func TestGetToken_ConcurrentReplacementDuringRefreshRetriesCleanly(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+
+	sessAMeta := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-alice-mint",
+		Scopes:        []string{"openid"},
+	}
+	setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-mint")
+	setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-mint"))
+	setMetaBool(&sessAMeta, metaKeyScopesVerified, true)
+	rawA, err := json.Marshal(sessAMeta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(rawA)
+	fake.secrets[SecretKeyRefreshToken+".rev-alice-mint"] = "rt-alice-mint"
+
+	postEntered := make(chan struct{})
+	releasePost := make(chan struct{})
+	p.httpClient = &blockingHTTPClient{
+		onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+			close(postEntered)
+			<-releasePost
+			return jsonHTTPResponse(http.StatusOK, TokenResponse{
+				AccessToken: "alice-stale-at",
+				TokenType:   "Bearer",
+				ExpiresIn:   3600,
+				Scope:       "openid",
+			}), nil
+		},
+	}
+
+	tokCh := make(chan *sdkplugin.TokenResponse, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		tok, tokErr := p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+		tokCh <- tok
+		errCh <- tokErr
+	}()
+
+	<-postEntered
+	_, err = p.storeCredentialsAndSeedToken(
+		context.Background(),
+		DefaultConfig(),
+		&TokenResponse{AccessToken: "bob-replacement-at", RefreshToken: "rt-bob-mint", TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"},
+		auth.FlowInteractive,
+		[]string{"openid"},
+		"sess-bob-mint",
+		DefaultADCClientID,
+		&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+		buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+		&auth.Token{AccessToken: "bob-replacement-at", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+	)
+	require.NoError(t, err)
+	close(releasePost)
+
+	require.NoError(t, <-errCh)
+	tok := <-tokCh
+	assert.Equal(t, "bob-replacement-at", tok.AccessToken)
+}
+
+func TestGetStatus_EmptySessionIDRotationDoesNotDoubleProbe(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+
+	meta := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "user@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		Scopes:        []string{"openid"},
+	}
+	raw, err := json.Marshal(meta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(raw)
+	fake.secrets[SecretKeyRefreshToken] = "rt-initial"
+
+	var postCalls int
+	p.httpClient = &blockingHTTPClient{
+		onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+			postCalls++
+			return jsonHTTPResponse(http.StatusOK, TokenResponse{
+				AccessToken:  "rotated-at",
+				RefreshToken: "rt-rotated",
+				TokenType:    "Bearer",
+				ExpiresIn:    3600,
+			}), nil
+		},
+	}
+
+	st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+	require.NoError(t, err)
+	assert.True(t, st.Authenticated)
+	assert.Equal(t, 1, postCalls)
+
+	updated, err := p.loadMetadata(context.Background())
+	require.NoError(t, err)
+	assert.NotEmpty(t, updated.SessionID)
+}
+
+func TestGetToken_ConcurrentFlowSwitchAndForceRefreshPreserved(t *testing.T) {
+	t.Run("concurrent login switching from interactive to gcloud_adc recovers cleanly", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		adcDir := t.TempDir()
+		t.Setenv(EnvCloudSDKConfig, adcDir)
+		adcCreds := GcloudADCCredentials{
+			ClientID:     DefaultADCClientID,
+			ClientSecret: DefaultADCClientSecret,
+			RefreshToken: "adc-rt",
+			Type:         "authorized_user",
+		}
+		adcBytes, err := json.Marshal(adcCreds)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(adcDir, "application_default_credentials.json"), adcBytes, 0o600))
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-flow-switch",
+			Scopes:        []string{"openid"},
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-fs")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-fs"))
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-fs"] = "rt-alice-fs"
+
+		postEntered := make(chan struct{})
+		releasePost := make(chan struct{})
+		var calls int
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					close(postEntered)
+					<-releasePost
+					return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "alice-at", TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"}), nil
+				}
+				return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "gcloud-adc-switched-at", TokenType: "Bearer", ExpiresIn: 3600}), nil
+			},
+		}
+
+		tokCh := make(chan *sdkplugin.TokenResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			tok, tokErr := p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+			tokCh <- tok
+			errCh <- tokErr
+		}()
+
+		<-postEntered
+		_, err = p.storeGcloudADCMetadataAndSeedToken(context.Background(), &auth.Claims{Issuer: "https://accounts.google.com", Email: "adc@example.com"}, []string{"openid"}, true, gcloudADCFingerprint(&adcCreds), "", nil)
+		require.NoError(t, err)
+		close(releasePost)
+
+		require.NoError(t, <-errCh)
+		tok := <-tokCh
+		assert.Equal(t, "gcloud-adc-switched-at", tok.AccessToken)
+		assert.Equal(t, auth.FlowGcloudADC, tok.Flow)
+	})
+
+	t.Run("ForceRefresh true is preserved across concurrent session replacement retry", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-fr",
+			Scopes:        []string{"openid"},
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-fr")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-fr"))
+		setMetaBool(&sessAMeta, metaKeyScopesVerified, true)
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-fr"] = "rt-alice-fr"
+
+		postEntered := make(chan struct{})
+		releasePost := make(chan struct{})
+		var calls int
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					close(postEntered)
+					<-releasePost
+					return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "alice-stale-at", TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"}), nil
+				}
+				return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "bob-fresh-forced-at", TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"}), nil
+			},
+		}
+
+		tokCh := make(chan *sdkplugin.TokenResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			tok, tokErr := p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{
+				Scope:        "openid",
+				ForceRefresh: true,
+			})
+			tokCh <- tok
+			errCh <- tokErr
+		}()
+
+		<-postEntered
+		_, err = p.storeCredentialsAndSeedToken(
+			context.Background(),
+			DefaultConfig(),
+			&TokenResponse{AccessToken: "bob-cached-should-not-win", RefreshToken: "rt-bob-fr", TokenType: "Bearer", ExpiresIn: 3600, Scope: "openid"},
+			auth.FlowInteractive,
+			[]string{"openid"},
+			"sess-bob-fr",
+			DefaultADCClientID,
+			&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+			buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+			&auth.Token{AccessToken: "bob-cached-should-not-win", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+		)
+		require.NoError(t, err)
+		close(releasePost)
+
+		require.NoError(t, <-errCh)
+		tok := <-tokCh
+		assert.Equal(t, "bob-fresh-forced-at", tok.AccessToken)
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestParseMetadata_NullAndPartialCanonicalAndEmptySessionLogout(t *testing.T) {
+	t.Run("null metadata is errCorruptMetadata and partial canonical without lastLoginFlow is errInconsistentSession", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, _, _ := newTestPlugin(t)
+
+		_, err := p.parseMetadata(context.Background(), `null`)
+		require.ErrorIs(t, err, errCorruptMetadata)
+
+		_, err = p.parseMetadata(context.Background(), `{"metadata":{"noRefreshToken":true},"sessionId":"s1"}`)
+		require.ErrorIs(t, err, errInconsistentSession)
+
+		_, err = p.parseMetadata(context.Background(), `{"expiresAt":"2099-01-01T00:00:00Z"}`)
+		require.ErrorIs(t, err, errInconsistentSession)
+	})
+
+	t.Run("logoutIfRefreshRevisionMatches clears session with empty SessionID", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		meta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "user@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+		}
+		raw, err := json.Marshal(meta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(raw)
+		fake.secrets[SecretKeyRefreshToken] = "rt-empty-sess"
+
+		p.logoutIfRefreshRevisionMatches(context.Background(), "", "", "", "rt-empty-sess")
+		assert.Empty(t, fake.secrets)
+	})
+
+	t.Run("ListCachedTokens surfaces orphaned versioned refresh token and corrupt metadata refresh token", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		fake.secrets[SecretKeyRefreshToken+".rev-orphan"] = "orphan-versioned-rt"
+
+		tokens, err := p.ListCachedTokens(context.Background(), HandlerName)
+		require.NoError(t, err)
+		require.Len(t, tokens, 1)
+		assert.Equal(t, "refresh", tokens[0].TokenKind)
+		assert.True(t, tokens[0].IsExpired)
+
+		fake.secrets[SecretKeyMetadata] = `null`
+		tokens, err = p.ListCachedTokens(context.Background(), HandlerName)
+		require.NoError(t, err)
+		require.Len(t, tokens, 1)
+		assert.Equal(t, "refresh", tokens[0].TokenKind)
+		assert.True(t, tokens[0].IsExpired)
+
+		_, err = p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+		require.ErrorIs(t, err, ErrNotAuthenticated)
+		require.True(t, strings.Contains(err.Error(), "session"))
+	})
+
+	t.Run("concurrent login switching before loadSessionCredentials under refreshLock recovers cleanly", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		adcDir := t.TempDir()
+		t.Setenv(EnvCloudSDKConfig, adcDir)
+		adcCreds := GcloudADCCredentials{
+			ClientID:     DefaultADCClientID,
+			ClientSecret: DefaultADCClientSecret,
+			RefreshToken: "adc-rt",
+			Type:         "authorized_user",
+		}
+		adcBytes, err := json.Marshal(adcCreds)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(adcDir, "application_default_credentials.json"), adcBytes, 0o600))
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-prelock",
+			Scopes:        []string{"openid"},
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-prelock")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-prelock"))
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-prelock"] = "rt-alice-prelock"
+
+		// Hold refreshLock and wait until GetToken completes its pre-lock cache read so
+		// the replacement session is written deterministically right before loadSessionCredentials.
+		unlock, err := p.acquireRefreshLock(context.Background())
+		require.NoError(t, err)
+		cacheChecked := make(chan struct{})
+		expectedCacheKey := SecretKeyTokenPrefix + buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), "")
+		fake.getSecretFunc = func(_ context.Context, name string) error {
+			if name == expectedCacheKey {
+				select {
+				case <-cacheChecked:
+				default:
+					close(cacheChecked)
+				}
+			}
+			return nil
+		}
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "adc-after-lock", TokenType: "Bearer", ExpiresIn: 3600}), nil
+			},
+		}
+
+		tokCh := make(chan *sdkplugin.TokenResponse, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			tok, tokErr := p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+			tokCh <- tok
+			errCh <- tokErr
+		}()
+
+		<-cacheChecked
+		_, err = p.storeGcloudADCMetadataAndSeedToken(context.Background(), &auth.Claims{Issuer: "https://accounts.google.com", Email: "adc@example.com"}, []string{"openid"}, true, gcloudADCFingerprint(&adcCreds), "", nil)
+		require.NoError(t, err)
+		unlock()
+
+		require.NoError(t, <-errCh)
+		tok := <-tokCh
+		assert.Equal(t, "adc-after-lock", tok.AccessToken)
+		assert.Equal(t, auth.FlowGcloudADC, tok.Flow)
+	})
 }
