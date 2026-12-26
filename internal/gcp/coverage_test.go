@@ -326,6 +326,7 @@ func TestResolveAndAcquireToken_Impersonation(t *testing.T) {
 		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 		LastLoginFlow: auth.FlowInteractive,
 	}
+	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("refresh-token"))
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -359,6 +360,7 @@ func TestMintToken_Success(t *testing.T) {
 		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 		LastLoginFlow: auth.FlowInteractive,
 	}
+	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("my-refresh-token"))
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -390,6 +392,7 @@ func TestMintToken_InvalidGrant(t *testing.T) {
 		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 		LastLoginFlow: auth.FlowInteractive,
 	}
+	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("expired-token"))
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -414,6 +417,7 @@ func TestMintToken_RefreshTokenRotation(t *testing.T) {
 		SessionID:     "session-1",
 	}
 	setMetaBool(meta, metaKeyScopesVerified, true)
+	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("old-refresh-token"))
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -440,6 +444,7 @@ func TestGetStoredRefreshToken_Cached(t *testing.T) {
 		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 		LastLoginFlow: auth.FlowInteractive,
 	}
+	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("rt"))
 	metaBytes, _ := json.Marshal(meta)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -1283,6 +1288,7 @@ func TestAcquireSourceToken_Fallbacks(t *testing.T) {
 			Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 			LastLoginFlow: auth.FlowInteractive,
 		}
+		setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("rt"))
 		metaBytes, _ := json.Marshal(meta)
 		fake.secrets[SecretKeyMetadata] = string(metaBytes)
 
@@ -1798,6 +1804,7 @@ func TestGetStatus_StoredRefreshToken_InvalidRAPT(t *testing.T) {
 		Scopes:        []string{"openid"},
 		SessionID:     "test-session",
 	}
+	setMetaString(metadata, metaKeyRefreshTokenHash, fingerprintHash("test-refresh-token"))
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 	fake.secrets[SecretKeyRefreshToken] = "test-refresh-token"
@@ -1826,6 +1833,7 @@ func TestGetStatus_StoredRefreshToken_GenericFailure(t *testing.T) {
 		Scopes:        []string{"openid"},
 		SessionID:     "test-session",
 	}
+	setMetaString(metadata, metaKeyRefreshTokenHash, fingerprintHash("test-refresh-token"))
 	metaBytes, _ := json.Marshal(metadata)
 	fake.secrets[SecretKeyMetadata] = string(metaBytes)
 	fake.secrets[SecretKeyRefreshToken] = "test-refresh-token"

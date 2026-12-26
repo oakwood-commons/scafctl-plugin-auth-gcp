@@ -216,9 +216,11 @@ var canonicalMetadataMarkerKeys = []string{
 }
 
 func hasCanonicalMetadataMarker(rawMap map[string]any) bool {
-	for _, key := range canonicalMetadataMarkerKeys {
-		if _, present := rawMap[key]; present {
-			return true
+	for rawKey := range rawMap {
+		for _, marker := range canonicalMetadataMarkerKeys {
+			if strings.EqualFold(rawKey, marker) {
+				return true
+			}
 		}
 	}
 	return false
@@ -231,6 +233,26 @@ func isSessionReplacedInspectErr(err error) bool {
 		errors.Is(err, errCorruptMetadata)
 }
 
+func caseInsensitiveStringField(rawMap map[string]any, key string) (string, bool) {
+	var result string
+	seen := false
+	for k, val := range rawMap {
+		if !strings.EqualFold(k, key) {
+			continue
+		}
+		s, ok := val.(string)
+		if !ok {
+			return "", false
+		}
+		if seen && s != result {
+			return "", false
+		}
+		result = s
+		seen = true
+	}
+	return result, true
+}
+
 func (p *Plugin) inspectLegacyRefreshTokenForLogout(ctx context.Context, hostClient *sdkplugin.HostServiceClient, raw, fallbackLegacyRT string, hasFallbackLegacyRT bool) string {
 	var rawMap map[string]any
 	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil || rawMap == nil {
@@ -239,32 +261,27 @@ func (p *Plugin) inspectLegacyRefreshTokenForLogout(ctx context.Context, hostCli
 	if hasCanonicalMetadataMarker(rawMap) {
 		return ""
 	}
-	strField := func(key string) (string, bool) {
-		val, present := rawMap[key]
-		if !present {
-			return "", true
-		}
-		s, ok := val.(string)
-		return s, ok
-	}
 
-	rawFlow, ok := strField("flow")
+	rawFlow, ok := caseInsensitiveStringField(rawMap, "flow")
 	if !ok {
 		return ""
 	}
-	rawLoginFlow, ok := strField("loginFlow")
+	rawLoginFlow, ok := caseInsensitiveStringField(rawMap, "loginFlow")
 	if !ok {
 		return ""
 	}
-	revID, ok := strField("refreshTokenId")
+	revID, ok := caseInsensitiveStringField(rawMap, "refreshTokenId")
 	if !ok {
 		return ""
 	}
-	expectedHash, ok := strField("refreshTokenSha256")
+	expectedHash, ok := caseInsensitiveStringField(rawMap, "refreshTokenSha256")
 	if !ok {
 		return ""
 	}
-	if val, present := rawMap["noRefreshToken"]; present {
+	for k, val := range rawMap {
+		if !strings.EqualFold(k, "noRefreshToken") {
+			continue
+		}
 		noRT, isBool := val.(bool)
 		if !isBool || noRT {
 			return ""
@@ -301,27 +318,40 @@ func (p *Plugin) inspectLegacyRefreshTokenForListing(ctx context.Context, hostCl
 	if rt := p.inspectLegacyRefreshTokenForLogout(ctx, hostClient, raw, fallbackLegacyRT, hasFallbackLegacyRT); rt == "" {
 		return nil
 	}
-	var legacy struct {
-		Flow                  string    `json:"flow"`
-		LoginFlow             string    `json:"loginFlow"`
-		SessionID             string    `json:"sessionId"`
-		RefreshTokenExpiresAt time.Time `json:"refreshTokenExpiresAt"`
-		ExpiresAt             time.Time `json:"expiresAt"`
+	var rawMap map[string]any
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil || rawMap == nil {
+		return nil
 	}
-	_ = json.Unmarshal([]byte(raw), &legacy)
-	flow := auth.Flow(legacy.Flow)
+	rawFlow, ok := caseInsensitiveStringField(rawMap, "flow")
+	if !ok {
+		return nil
+	}
+	rawLoginFlow, ok := caseInsensitiveStringField(rawMap, "loginFlow")
+	if !ok {
+		return nil
+	}
+	sessionID, ok := caseInsensitiveStringField(rawMap, "sessionId")
+	if !ok {
+		sessionID = ""
+	}
+	flow := auth.Flow(rawFlow)
 	if flow == "" {
-		flow = auth.Flow(legacy.LoginFlow)
+		flow = auth.Flow(rawLoginFlow)
 	}
-	expiresAt := legacy.RefreshTokenExpiresAt
-	if expiresAt.IsZero() {
-		expiresAt = legacy.ExpiresAt
+	var expiresAt time.Time
+	for _, expKey := range []string{"refreshTokenExpiresAt", "expiresAt"} {
+		if rawExp, expOK := caseInsensitiveStringField(rawMap, expKey); expOK && rawExp != "" {
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, rawExp); parseErr == nil {
+				expiresAt = parsed
+				break
+			}
+		}
 	}
 	return &auth.CachedTokenInfo{
 		Handler:   HandlerName,
 		TokenKind: "refresh",
 		Flow:      flow,
-		SessionID: legacy.SessionID,
+		SessionID: sessionID,
 		ExpiresAt: expiresAt,
 		IsExpired: true,
 	}
@@ -1097,8 +1127,14 @@ func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*
 		return metadata, "", false, nil
 	}
 
+	revID := metadata.MetaString(metaKeyRefreshTokenID)
+	expectedHash := metadata.MetaString(metaKeyRefreshTokenHash)
+	if revID == "" && expectedHash == "" {
+		return nil, "", false, fmt.Errorf("%w: missing refresh token binding", errInconsistentSession)
+	}
+
 	var refreshToken string
-	if revID := metadata.MetaString(metaKeyRefreshTokenID); revID != "" {
+	if revID != "" {
 		verRT, verFound, verErr := hostClient.GetSecret(ctx, p.versionedRefreshKey(ctx, revID))
 		if verErr != nil {
 			return nil, "", false, verErr
@@ -1112,24 +1148,18 @@ func (p *Plugin) inspectStoredMetadataAndRefreshUnlocked(ctx context.Context) (*
 		if legacyErr != nil {
 			return nil, "", false, legacyErr
 		}
-		if legacyFound && legacyRT != "" {
-			refreshToken = legacyRT
+		if !legacyFound || legacyRT == "" || fingerprintHash(legacyRT) != expectedHash {
+			return nil, "", false, errInconsistentSession
 		}
+		refreshToken = legacyRT
 	}
 
 	// When metadata bound a specific refresh token hash, require a matching token.
-	if expectedHash := metadata.MetaString(metaKeyRefreshTokenHash); expectedHash != "" {
-		if refreshToken == "" || fingerprintHash(refreshToken) != expectedHash {
-			return nil, "", false, errInconsistentSession
-		}
-		return metadata, refreshToken, true, nil
+	if expectedHash != "" && fingerprintHash(refreshToken) != expectedHash {
+		return nil, "", false, errInconsistentSession
 	}
 
-	if refreshToken != "" {
-		return metadata, refreshToken, true, nil
-	}
-
-	return metadata, "", false, nil
+	return metadata, refreshToken, true, nil
 }
 
 // loadSessionCredentials atomically loads a refresh-token-backed session
@@ -1223,17 +1253,23 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 				return
 			}
 		}
-	} else {
+	} else if isRefreshTokenFlow(token.Flow) {
+		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
+		if err != nil || !found || metaRaw == "" {
+			return
+		}
+		curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
+		if parseErr != nil || curMeta.SessionID != "" || curMeta.LastLoginFlow != token.Flow {
+			return
+		}
+	} else if token.Flow == auth.FlowMetadata {
 		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
 		if err != nil {
 			return
 		}
 		if found && metaRaw != "" {
 			curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
-			if parseErr != nil {
-				return
-			}
-			if curMeta.SessionID != "" || (token.Flow != "" && curMeta.LastLoginFlow != token.Flow) {
+			if parseErr != nil || curMeta.SessionID != "" || curMeta.LastLoginFlow != auth.FlowMetadata {
 				return
 			}
 		}

@@ -609,6 +609,7 @@ func TestLegacyUnverifiedCacheAndMetadataAreNotTrusted(t *testing.T) {
 			LastLoginFlow: auth.FlowInteractive,
 			Scopes:        []string{"openid", "https://www.googleapis.com/auth/drive"},
 			SessionID:     "legacy-session-1",
+			Metadata:      map[string]any{metaKeyRefreshTokenHash: fingerprintHash("legacy-rt")},
 		})
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)
@@ -658,6 +659,7 @@ func TestLegacyUnverifiedCacheAndMetadataAreNotTrusted(t *testing.T) {
 			LastLoginFlow: auth.FlowInteractive,
 			Scopes:        []string{"openid", "https://www.googleapis.com/auth/drive"},
 			SessionID:     "legacy-session-2",
+			Metadata:      map[string]any{metaKeyRefreshTokenHash: fingerprintHash("legacy-rt-2")},
 		})
 		require.NoError(t, err)
 		fake.secrets[SecretKeyMetadata] = string(legacyMeta)

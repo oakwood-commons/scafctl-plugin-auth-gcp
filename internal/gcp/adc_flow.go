@@ -593,11 +593,7 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 	if cacheErr != nil || cached == nil || !cached.IsValidFor(minValidFor) {
 		return nil, "", false, nil
 	}
-	if !hasRefresh && sessionID != "" {
-		if cached.SessionID != sessionID {
-			return nil, "", false, nil
-		}
-	} else if cached.SessionID != "" && sessionID != "" && cached.SessionID != sessionID {
+	if cached.SessionID != sessionID {
 		return nil, "", false, nil
 	}
 	if entryVersion < currentTokenCacheVersion {
@@ -611,9 +607,6 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 	}
 	if cached.Flow == "" {
 		cached.Flow = userFlow
-	}
-	if cached.SessionID == "" && sessionID != "" {
-		cached.SessionID = sessionID
 	}
 	var sessionVerifiedScopes []string
 	if metaBool(metadata, metaKeyScopesVerified) && len(metadata.Scopes) > 0 {
