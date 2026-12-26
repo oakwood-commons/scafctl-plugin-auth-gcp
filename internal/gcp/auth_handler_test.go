@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1221,10 +1222,12 @@ func TestLegacyPreCanonicalMetadata_RejectedWithRecovery(t *testing.T) {
 					TokenType:   "Bearer",
 					ExpiresIn:   3600,
 				})
+				saKeyPathJSON, marshalPathErr := json.Marshal(saKeyPath)
+				require.NoError(t, marshalPathErr)
 				_, err = p.Login(context.Background(), HandlerName, sdkplugin.LoginRequest{
 					Flow: auth.FlowServicePrincipal,
 					Settings: map[string]json.RawMessage{
-						"serviceAccountKeyFile": json.RawMessage(`"` + saKeyPath + `"`),
+						"serviceAccountKeyFile": json.RawMessage(saKeyPathJSON),
 					},
 				}, nil)
 				require.NoError(t, err)
@@ -1280,7 +1283,7 @@ func TestHandlerMetadata_TypeValidationAndRoundTrip(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		loaded, err := p.parseMetadata(fake.secrets[SecretKeyMetadata])
+		loaded, err := p.parseMetadata(context.Background(), fake.secrets[SecretKeyMetadata])
 		require.NoError(t, err)
 		assert.Equal(t, auth.FlowGcloudADC, loaded.LastLoginFlow)
 		assert.Equal(t, "fp-abc123", loaded.MetaString(metaKeyCredentialFingerprint))
@@ -1321,7 +1324,7 @@ func TestHandlerMetadata_TypeValidationAndRoundTrip(t *testing.T) {
 			fake.secrets[SecretKeyMetadata] = tc.raw
 			fake.secrets[SecretKeyRefreshToken] = "should-not-be-used"
 
-			_, err := p.parseMetadata(tc.raw)
+			_, err := p.parseMetadata(context.Background(), tc.raw)
 			require.ErrorIs(t, err, errInconsistentSession)
 
 			st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
@@ -1368,4 +1371,490 @@ func TestGetStatus_PropagatesAndUpdatesLastRefreshOnRotation(t *testing.T) {
 	assert.True(t, st.Authenticated)
 	assert.True(t, st.LastRefresh.After(oldTime))
 	assert.True(t, st.ExpiresAt.After(oldExpiry))
+}
+
+func TestLegacyLogout_HonorsSessionBindingsBeforeRevocation(t *testing.T) {
+	cases := []struct {
+		name           string
+		legacyMetadata string
+		legacyMirrorRT string
+		versionedKey   string
+		versionedRT    string
+	}{
+		{
+			name:           "noRefreshToken true skips stale legacy mirror revocation",
+			legacyMetadata: `{"claims":{"email":"bob@example.com"},"flow":"interactive","noRefreshToken":true,"sessionId":"bob-legacy"}`,
+			legacyMirrorRT: "alice-stale-rt",
+		},
+		{
+			name:           "non-refresh flow skips stale legacy mirror revocation",
+			legacyMetadata: `{"claims":{"email":"sa@proj.iam.gserviceaccount.com"},"flow":"service_principal","sessionId":"sa-legacy"}`,
+			legacyMirrorRT: "previous-user-rt",
+		},
+		{
+			name:           "hash-mismatched versioned token is not revoked",
+			legacyMetadata: `{"claims":{"email":"user@example.com"},"flow":"interactive","refreshTokenId":"rev-1","refreshTokenSha256":"` + fingerprintHash("expected-rt") + `","sessionId":"sess-hash"}`,
+			versionedKey:   SecretKeyRefreshToken + ".rev-1",
+			versionedRT:    "tampered-rt",
+		},
+		{
+			name:           "wrong-type noRefreshToken fails closed without revoking",
+			legacyMetadata: `{"claims":{"email":"user@example.com"},"flow":"interactive","noRefreshToken":"true","sessionId":"sess-bad-type"}`,
+			legacyMirrorRT: "stale-rt",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAmbientGCPEnv(t)
+			p, fake, mockHTTP := newTestPlugin(t)
+			fake.secrets[SecretKeyMetadata] = tc.legacyMetadata
+			if tc.legacyMirrorRT != "" {
+				fake.secrets[SecretKeyRefreshToken] = tc.legacyMirrorRT
+			}
+			if tc.versionedKey != "" {
+				fake.secrets[tc.versionedKey] = tc.versionedRT
+			}
+
+			require.NoError(t, p.Logout(context.Background(), HandlerName, sdkplugin.LogoutRequest{}))
+			assert.Empty(t, fake.secrets, "local secrets must still be cleared on legacy logout")
+			assert.Empty(t, mockHTTP.GetRequests(), "stale or hash-mismatched token must not be revoked remotely")
+		})
+	}
+}
+
+func TestLegacyReauthHints_PreserveProfileAndFlowSafely(t *testing.T) {
+	t.Run("default and named profiles include profile and CLI flow flags", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		p.cfg.BinaryName = "scafctl"
+
+		workCtx := auth.WithProfile(context.Background(), "work")
+		workMetaKey := p.secretKey(workCtx, secretSuffixMetadata)
+		fake.secrets[workMetaKey] = `{"flow":"device_code"}`
+
+		st, err := p.GetStatus(workCtx, HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, st.Authenticated)
+		assert.Contains(t, st.Reason, "scafctl auth login gcp --profile work --flow device-code")
+
+		_, err = p.GetToken(workCtx, HandlerName, sdkplugin.TokenRequest{Scope: "openid"})
+		require.ErrorIs(t, err, ErrNotAuthenticated)
+		assert.Contains(t, err.Error(), "scafctl auth login gcp --profile work --flow device-code")
+	})
+
+	t.Run("missing flow omits --flow value and prompts user to specify desired flow", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		p.cfg.BinaryName = "scafctl"
+		fake.secrets[SecretKeyMetadata] = `{"claims":{"email":"user@example.com"}}`
+
+		st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, st.Authenticated)
+		assert.Contains(t, st.Reason, "run 'scafctl auth login gcp' with the desired --flow")
+	})
+
+	t.Run("unsafe profile suppresses runnable shell command", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+		p.cfg.BinaryName = "scafctl"
+
+		unsafeCtx := auth.WithProfile(context.Background(), "work;id")
+		fake.secrets[p.secretKey(unsafeCtx, secretSuffixMetadata)] = `{"flow":"interactive"}`
+
+		st, err := p.GetStatus(unsafeCtx, HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, st.Authenticated)
+		assert.NotContains(t, st.Reason, "scafctl auth login")
+		assert.Contains(t, st.Reason, `"work;id"`)
+		assert.Contains(t, st.Reason, `"interactive"`)
+	})
+}
+
+func TestGetStatus_ConcurrentLoginReplacementRetriesCleanly(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+
+	sessAMeta := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-alice",
+		ExpiresAt:     time.Now().Add(24 * time.Hour),
+		LastRefresh:   time.Now().Add(-time.Hour),
+	}
+	setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice")
+	setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice"))
+	rawA, err := json.Marshal(sessAMeta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(rawA)
+	fake.secrets[SecretKeyRefreshToken+".rev-alice"] = "rt-alice"
+
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	p.httpClient = &blockingHTTPClient{
+		onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+			close(probeEntered)
+			<-releaseProbe
+			return jsonHTTPResponse(http.StatusOK, TokenResponse{
+				AccessToken: "alice-probed-at",
+				TokenType:   "Bearer",
+				ExpiresIn:   3600,
+			}), nil
+		},
+	}
+
+	statusCh := make(chan *auth.Status, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		statusCh <- st
+		errCh <- stErr
+	}()
+
+	<-probeEntered
+
+	// Replace Session A with Session B (including its initial cached token) while Session A's probe is in flight.
+	bobExpiry := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	_, err = p.storeCredentialsAndSeedToken(
+		context.Background(),
+		DefaultConfig(),
+		&TokenResponse{
+			AccessToken:  "bob-at",
+			RefreshToken: "rt-bob",
+			TokenType:    "Bearer",
+			ExpiresIn:    3600,
+		},
+		auth.FlowInteractive,
+		[]string{"openid"},
+		"sess-bob",
+		DefaultADCClientID,
+		&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+		buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+		&auth.Token{
+			AccessToken: "bob-at",
+			TokenType:   "Bearer",
+			ExpiresAt:   bobExpiry,
+			Scope:       "openid",
+			Flow:        auth.FlowInteractive,
+		},
+	)
+	require.NoError(t, err)
+	close(releaseProbe)
+
+	require.NoError(t, <-errCh)
+	st := <-statusCh
+	require.True(t, st.Authenticated)
+	require.NotNil(t, st.Claims)
+	assert.Equal(t, "bob@example.com", st.Claims.Email, "GetStatus must not mix Session A claims with Session B timestamps")
+	assert.Equal(t, []string{"openid"}, st.Scopes)
+}
+
+func TestMintToken_NonRotatingUpdatesLastRefresh(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, mockHTTP := newTestPlugin(t)
+
+	oldRefresh := time.Now().Add(-12 * time.Hour).UTC().Truncate(time.Second)
+	md := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "user@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		ExpiresAt:     time.Now().Add(30 * 24 * time.Hour),
+		LastRefresh:   oldRefresh,
+		SessionID:     "sess-nonrot-refresh",
+		Scopes:        []string{"openid"},
+	}
+	setMetaString(&md, metaKeyRefreshTokenID, "rev-1")
+	setMetaString(&md, metaKeyRefreshTokenHash, fingerprintHash("rt-1"))
+	setMetaBool(&md, metaKeyScopesVerified, true)
+	raw, err := json.Marshal(md)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(raw)
+	fake.secrets[SecretKeyRefreshToken+".rev-1"] = "rt-1"
+
+	mockHTTP.AddResponse(http.StatusOK, TokenResponse{
+		AccessToken: "minted-at-1",
+		TokenType:   "Bearer",
+		ExpiresIn:   3600,
+		Scope:       "openid",
+	})
+
+	tok, err := p.GetToken(context.Background(), HandlerName, sdkplugin.TokenRequest{
+		Scope:        "openid",
+		ForceRefresh: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "minted-at-1", tok.AccessToken)
+
+	updated, err := p.loadMetadata(context.Background())
+	require.NoError(t, err)
+	assert.True(t, updated.LastRefresh.After(oldRefresh), "non-rotating GetToken refresh must advance LastRefresh")
+
+	st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+	require.NoError(t, err)
+	assert.True(t, st.Authenticated)
+	assert.True(t, st.LastRefresh.Equal(updated.LastRefresh))
+}
+
+func TestGetStatus_NonRotatingProbeDoesNotMutateLastRefresh(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, mockHTTP := newTestPlugin(t)
+
+	initialRefresh := time.Now().Add(-6 * time.Hour).UTC().Truncate(time.Second)
+	md := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "user@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		ExpiresAt:     time.Now().Add(30 * 24 * time.Hour),
+		LastRefresh:   initialRefresh,
+		SessionID:     "sess-readonly-probe",
+		Scopes:        []string{"openid"},
+	}
+	setMetaString(&md, metaKeyRefreshTokenID, "rev-ro")
+	setMetaString(&md, metaKeyRefreshTokenHash, fingerprintHash("rt-ro"))
+	raw, err := json.Marshal(md)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(raw)
+	fake.secrets[SecretKeyRefreshToken+".rev-ro"] = "rt-ro"
+
+	mockHTTP.AddResponse(http.StatusOK, TokenResponse{
+		AccessToken: "probed-at",
+		TokenType:   "Bearer",
+		ExpiresIn:   3600,
+	})
+
+	st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+	require.NoError(t, err)
+	assert.True(t, st.Authenticated)
+	assert.True(t, st.LastRefresh.Equal(initialRefresh))
+	assert.Equal(t, string(raw), fake.secrets[SecretKeyMetadata], "non-rotating GetStatus probe must leave metadata untouched")
+}
+
+func TestGetStatus_ConcurrentErrorAndLogoutRetry(t *testing.T) {
+	t.Run("replacement during failing invalid_grant probe retries and returns replacement session", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-err",
+			ExpiresAt:     time.Now().Add(24 * time.Hour),
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-err")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-err"))
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-err"] = "rt-alice-err"
+
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				close(probeEntered)
+				<-releaseProbe
+				return jsonHTTPResponse(http.StatusBadRequest, TokenErrorResponse{
+					Error:            "invalid_grant",
+					ErrorDescription: "revoked old session",
+				}), nil
+			},
+		}
+
+		statusCh := make(chan *auth.Status, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+			statusCh <- st
+			errCh <- stErr
+		}()
+
+		<-probeEntered
+		_, err = p.storeCredentialsAndSeedToken(
+			context.Background(),
+			DefaultConfig(),
+			&TokenResponse{AccessToken: "bob-at", RefreshToken: "rt-bob", TokenType: "Bearer", ExpiresIn: 3600},
+			auth.FlowInteractive,
+			[]string{"openid"},
+			"sess-bob-err",
+			DefaultADCClientID,
+			&auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+			buildCacheKey(auth.FlowInteractive, fingerprintHash(DefaultADCClientID), ""),
+			&auth.Token{AccessToken: "bob-at", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Scope: "openid", Flow: auth.FlowInteractive},
+		)
+		require.NoError(t, err)
+		close(releaseProbe)
+
+		require.NoError(t, <-errCh)
+		st := <-statusCh
+		require.True(t, st.Authenticated)
+		require.NotNil(t, st.Claims)
+		assert.Equal(t, "bob@example.com", st.Claims.Email)
+	})
+
+	t.Run("concurrent logout during probe returns unauthenticated instead of stale expired error", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		sessAMeta := auth.HandlerMetadata{
+			Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+			LastLoginFlow: auth.FlowInteractive,
+			SessionID:     "sess-alice-logout",
+			ExpiresAt:     time.Now().Add(24 * time.Hour),
+		}
+		setMetaString(&sessAMeta, metaKeyRefreshTokenID, "rev-alice-logout")
+		setMetaString(&sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-alice-logout"))
+		rawA, err := json.Marshal(sessAMeta)
+		require.NoError(t, err)
+		fake.secrets[SecretKeyMetadata] = string(rawA)
+		fake.secrets[SecretKeyRefreshToken+".rev-alice-logout"] = "rt-alice-logout"
+
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				close(probeEntered)
+				<-releaseProbe
+				return jsonHTTPResponse(http.StatusBadRequest, TokenErrorResponse{Error: "invalid_grant"}), nil
+			},
+		}
+
+		statusCh := make(chan *auth.Status, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			st, stErr := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+			statusCh <- st
+			errCh <- stErr
+		}()
+
+		<-probeEntered
+		fake.mu.Lock()
+		delete(fake.secrets, SecretKeyMetadata)
+		delete(fake.secrets, SecretKeyRefreshToken+".rev-alice-logout")
+		fake.mu.Unlock()
+		close(releaseProbe)
+
+		require.NoError(t, <-errCh)
+		st := <-statusCh
+		assert.False(t, st.Authenticated)
+		assert.Nil(t, st.Claims)
+		assert.Empty(t, st.Reason)
+	})
+
+	t.Run("repeated concurrent session replacement exhausts retries cleanly", func(t *testing.T) {
+		clearAmbientGCPEnv(t)
+		p, fake, _ := newTestPlugin(t)
+
+		writeSess := func(id, rev, rt string) {
+			md := auth.HandlerMetadata{
+				Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: id + "@example.com"},
+				LastLoginFlow: auth.FlowInteractive,
+				SessionID:     id,
+				ExpiresAt:     time.Now().Add(24 * time.Hour),
+			}
+			setMetaString(&md, metaKeyRefreshTokenID, rev)
+			setMetaString(&md, metaKeyRefreshTokenHash, fingerprintHash(rt))
+			raw, marshalErr := json.Marshal(md)
+			require.NoError(t, marshalErr)
+			fake.mu.Lock()
+			fake.secrets[SecretKeyMetadata] = string(raw)
+			fake.secrets[SecretKeyRefreshToken+"."+rev] = rt
+			fake.mu.Unlock()
+		}
+		writeSess("sess-1", "rev-1", "rt-1")
+
+		var calls int
+		p.httpClient = &blockingHTTPClient{
+			onPost: func(_ context.Context, _ string, _ url.Values) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					writeSess("sess-2", "rev-2", "rt-2")
+				} else {
+					writeSess("sess-3", "rev-3", "rt-3")
+				}
+				return jsonHTTPResponse(http.StatusOK, TokenResponse{AccessToken: "at", TokenType: "Bearer", ExpiresIn: 3600}), nil
+			},
+		}
+
+		st, err := p.GetStatus(context.Background(), HandlerName, sdkplugin.StatusRequest{})
+		require.NoError(t, err)
+		assert.False(t, st.Authenticated)
+		assert.Equal(t, "stored session changed concurrently; retry status check", st.Reason)
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestTouchSessionLastRefresh_SkipsSupersededSession(t *testing.T) {
+	clearAmbientGCPEnv(t)
+	p, fake, _ := newTestPlugin(t)
+
+	sessAMeta := &auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "alice@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-a",
+	}
+	setMetaString(sessAMeta, metaKeyRefreshTokenID, "rev-a")
+	setMetaString(sessAMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-a"))
+
+	bobRefresh := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	sessBMeta := auth.HandlerMetadata{
+		Claims:        &auth.Claims{Issuer: "https://accounts.google.com", Email: "bob@example.com"},
+		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-b",
+		LastRefresh:   bobRefresh,
+	}
+	setMetaString(&sessBMeta, metaKeyRefreshTokenID, "rev-b")
+	setMetaString(&sessBMeta, metaKeyRefreshTokenHash, fingerprintHash("rt-b"))
+	rawB, err := json.Marshal(sessBMeta)
+	require.NoError(t, err)
+	fake.secrets[SecretKeyMetadata] = string(rawB)
+
+	p.touchSessionLastRefresh(context.Background(), sessAMeta, "rt-a", time.Now())
+
+	loaded, err := p.loadMetadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "sess-b", loaded.SessionID)
+	assert.True(t, loaded.LastRefresh.Equal(bobRefresh))
+}
+
+func TestHelpers_SameMetadataSessionAndFlowFlags(t *testing.T) {
+	assert.False(t, sameMetadataSession(nil, &auth.HandlerMetadata{}))
+	assert.False(t, sameMetadataSession(&auth.HandlerMetadata{}, nil))
+
+	a := &auth.HandlerMetadata{
+		LastLoginFlow: auth.FlowInteractive,
+		ClientID:      "cid",
+		Scopes:        []string{"openid"},
+		Claims:        &auth.Claims{Issuer: "iss", Subject: "sub", Email: "u@example.com"},
+	}
+	b := &auth.HandlerMetadata{
+		LastLoginFlow: auth.FlowInteractive,
+		ClientID:      "cid",
+		Scopes:        []string{"openid"},
+		Claims:        &auth.Claims{Issuer: "iss", Subject: "sub", Email: "u@example.com"},
+	}
+	assert.True(t, sameMetadataSession(a, b))
+	b.Scopes = []string{"openid", "email"}
+	assert.False(t, sameMetadataSession(a, b))
+	b.Scopes = []string{"openid"}
+	setMetaString(b, MetaKeyImpersonateServiceAccount, "sa@proj.iam.gserviceaccount.com")
+	assert.False(t, sameMetadataSession(a, b))
+
+	for raw, want := range map[string]string{
+		"interactive":       "interactive",
+		"device_code":       "device-code",
+		"service_principal": "service-principal",
+		"workload_identity": "workload-identity",
+		"metadata":          "metadata",
+		"gcloud_adc":        "gcloud-adc",
+	} {
+		got, ok := cliFlowFlagValue(raw)
+		assert.True(t, ok, raw)
+		assert.Equal(t, want, got)
+	}
+	_, ok := cliFlowFlagValue("unknown_flow")
+	assert.False(t, ok)
+
+	p, _, _ := newTestPlugin(t)
+	p.cfg.BinaryName = "scafctl;id"
+	assert.Equal(t, `re-authenticate using flow "interactive"`, p.formatLegacyReauthHint(context.Background(), `{"flow":"interactive"}`))
+	assert.Equal(t, "re-authenticate using the previous login flow", p.formatLegacyReauthHint(context.Background(), `{}`))
 }

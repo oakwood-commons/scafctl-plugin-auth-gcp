@@ -467,7 +467,8 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 	// Persist rotated refresh tokens before validating or returning the access
 	// token so a superseded refresh grant is never left in storage if the access
 	// token scope field is malformed.
-	if tokenResp.RefreshToken != "" && tokenResp.RefreshToken != refreshToken {
+	rotated := tokenResp.RefreshToken != "" && tokenResp.RefreshToken != refreshToken
+	if rotated {
 		lgr.V(1).Info("refresh token rotated, storing new token")
 		if storeErr := p.storeRotatedCredentials(ctx, cfg, &tokenResp, metadata, refreshToken, clientID); storeErr != nil {
 			return nil, "", false, nil, fmt.Errorf("persisting rotated refresh token: %w", storeErr)
@@ -477,6 +478,10 @@ func (p *Plugin) mintTokenLocked(ctx context.Context, scope string) (*auth.Token
 	respScopes, scopeParseErr := parseResponseScopeString(tokenResp.Scope)
 	if scopeParseErr != nil {
 		return nil, "", false, nil, fmt.Errorf("token refresh failed: token endpoint returned malformed scope value: %w", scopeParseErr)
+	}
+
+	if !rotated {
+		p.touchSessionLastRefresh(ctx, metadata, refreshToken, time.Now())
 	}
 
 	expiresAt := time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
