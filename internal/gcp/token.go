@@ -853,9 +853,16 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			reconcileCancel()
 		}
 
-		// 3. Best-effort mirror to legacyRefreshKey bounded by cleanupTimeout while
-		// still honoring caller cancellation so Login aborts promptly if canceled.
-		mirrorCtx, mirrorCancel := context.WithTimeout(ctx, p.cleanupTimeoutDuration())
+		// 3. Mirror refresh token to legacyRefreshKey. Consumed refresh-token
+		// rotations detach from caller cancellation so persistence completes
+		// cleanly; initial/replacement logins honor caller cancellation and roll back.
+		var mirrorCtx context.Context
+		var mirrorCancel context.CancelFunc
+		if isRotation {
+			mirrorCtx, mirrorCancel = p.newCleanupContext(ctx)
+		} else {
+			mirrorCtx, mirrorCancel = context.WithTimeout(ctx, p.cleanupTimeoutDuration())
+		}
 		if err := hostClient.SetSecret(mirrorCtx, legacyRefreshKey, tokenResp.RefreshToken); err != nil {
 			lgr.V(1).Info("warning: failed to mirror refresh token to legacy secret key", "error", err)
 		}
@@ -865,7 +872,13 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 		// any write rolls back cleanly before stale cache entries or prior
 		// refresh-token revisions are deleted.
 		if hasInitialSeed {
-			seedCtx, seedCancel := context.WithTimeout(ctx, p.cleanupTimeoutDuration())
+			var seedCtx context.Context
+			var seedCancel context.CancelFunc
+			if isRotation {
+				seedCtx, seedCancel = p.newCleanupContext(ctx)
+			} else {
+				seedCtx, seedCancel = context.WithTimeout(ctx, p.cleanupTimeoutDuration())
+			}
 			if seedErr := hostClient.SetSecret(seedCtx, seedFullKey, seedRaw); seedErr != nil {
 				lgr.V(1).Info("failed to seed initial access token", "error", seedErr)
 			} else {
@@ -874,24 +887,31 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			seedCancel()
 		}
 
+		rollbackStagedRefreshWrite := func() {
+			reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
+			defer reconcileCancel()
+			restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
+			restoreSecretSnapshot(reconcileCtx, hostClient, legacyRefreshKey, hadPrevLegacy, prevLegacyRaw)
+			if hasInitialSeed {
+				restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
+			}
+			if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
+				var verifyMeta auth.HandlerMetadata
+				stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.MetaString(metaKeyRefreshTokenID) == revID
+				if !stillReferenced {
+					_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
+				}
+			}
+		}
+
 		if commitHook != nil {
 			if hookErr := commitHook(ctx); hookErr != nil {
-				reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
-				restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
-				restoreSecretSnapshot(reconcileCtx, hostClient, legacyRefreshKey, hadPrevLegacy, prevLegacyRaw)
-				if hasInitialSeed {
-					restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
-				}
-				if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-					var verifyMeta auth.HandlerMetadata
-					stillReferenced := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.MetaString(metaKeyRefreshTokenID) == revID
-					if !stillReferenced {
-						_ = hostClient.DeleteSecret(reconcileCtx, verRefreshKey)
-					}
-				}
-				reconcileCancel()
+				rollbackStagedRefreshWrite()
 				return "", hookErr
 			}
+		} else if !isRotation && ctx.Err() != nil {
+			rollbackStagedRefreshWrite()
+			return "", ctx.Err()
 		}
 		committed = true
 	} else {
@@ -939,22 +959,29 @@ func (p *Plugin) storeCredentialsLockedWithSeedAndHook(
 			return "", fmt.Errorf("failed to store metadata: %w", err)
 		}
 
-		if commitHook != nil {
-			if hookErr := commitHook(ctx); hookErr != nil {
-				reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
-				restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
-				if hasInitialSeed {
-					if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
-						var verifyMeta auth.HandlerMetadata
-						stillActive := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.SessionID == sessionID
-						if !stillActive {
-							restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
-						}
+		rollbackStagedNoRefreshWrite := func() {
+			reconcileCtx, reconcileCancel := p.newCleanupContext(ctx)
+			defer reconcileCancel()
+			restoreSecretSnapshot(reconcileCtx, hostClient, metadataKey, hadPrevMeta, prevMetaRaw)
+			if hasInitialSeed {
+				if verifyRaw, verifyFound, verifyErr := hostClient.GetSecret(reconcileCtx, metadataKey); verifyErr == nil {
+					var verifyMeta auth.HandlerMetadata
+					stillActive := verifyFound && json.Unmarshal([]byte(verifyRaw), &verifyMeta) == nil && verifyMeta.SessionID == sessionID
+					if !stillActive {
+						restoreSecretSnapshot(reconcileCtx, hostClient, seedFullKey, hadPrevSeed, prevSeedRaw)
 					}
 				}
-				reconcileCancel()
+			}
+		}
+
+		if commitHook != nil {
+			if hookErr := commitHook(ctx); hookErr != nil {
+				rollbackStagedNoRefreshWrite()
 				return "", hookErr
 			}
+		} else if !isRotation && ctx.Err() != nil {
+			rollbackStagedNoRefreshWrite()
+			return "", ctx.Err()
 		}
 		committed = true
 
@@ -1220,6 +1247,9 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 	if token == nil || token.AccessToken == "" {
 		return
 	}
+	if token.SessionID == "" && isRefreshTokenFlow(token.Flow) {
+		return
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return
@@ -1252,15 +1282,6 @@ func (p *Plugin) cacheUserTokenWithFingerprint(ctx context.Context, cacheKey str
 			if curMeta.SessionID != "" && (curMeta.LastLoginFlow != auth.FlowGcloudADC || (storedFP != "" && storedFP == credentialFingerprint)) {
 				return
 			}
-		}
-	} else if isRefreshTokenFlow(token.Flow) {
-		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
-		if err != nil || !found || metaRaw == "" {
-			return
-		}
-		curMeta, parseErr := p.parseMetadata(ctx, metaRaw)
-		if parseErr != nil || curMeta.SessionID != "" || curMeta.LastLoginFlow != token.Flow {
-			return
 		}
 	} else if token.Flow == auth.FlowMetadata {
 		metaRaw, found, err := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))

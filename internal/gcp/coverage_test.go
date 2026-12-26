@@ -443,6 +443,7 @@ func TestGetStoredRefreshToken_Cached(t *testing.T) {
 	meta := &auth.HandlerMetadata{
 		Claims:        &auth.Claims{Issuer: "https://accounts.google.com"},
 		LastLoginFlow: auth.FlowInteractive,
+		SessionID:     "sess-cached-1",
 	}
 	setMetaString(meta, metaKeyRefreshTokenHash, fingerprintHash("rt"))
 	metaBytes, _ := json.Marshal(meta)
@@ -459,6 +460,7 @@ func TestGetStoredRefreshToken_Cached(t *testing.T) {
 		CacheVersion:   currentTokenCacheVersion,
 		CachedAt:       time.Now(),
 		Flow:           auth.FlowInteractive,
+		SessionID:      "sess-cached-1",
 	}
 	data, _ := json.Marshal(entry)
 	fake.secrets[SecretKeyTokenPrefix+cacheKey] = string(data)

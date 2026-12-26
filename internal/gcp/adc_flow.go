@@ -585,6 +585,9 @@ func (p *Plugin) lookupCachedRefreshFlowToken(ctx context.Context, minValidFor t
 		storedClientID = DefaultADCClientID
 	}
 	sessionID := metadata.SessionID
+	if sessionID == "" {
+		return nil, "", false, nil
+	}
 
 	// Use empty scope in key because mintToken/refresh never passes scope to
 	// Google -- the token always covers all authorized scopes.

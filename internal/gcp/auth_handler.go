@@ -1152,6 +1152,7 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 	var results []*auth.CachedTokenInfo
 
 	// Refresh token (ADC browser / device code flow, including legacy or orphaned tokens)
+	var unbackedUserMeta *auth.HandlerMetadata
 	if metadata, _, hasRefresh, inspectErr := p.inspectStoredMetadataAndRefreshUnlocked(ctx); inspectErr == nil && hasRefresh {
 		info := &auth.CachedTokenInfo{
 			Handler:   HandlerName,
@@ -1166,6 +1167,8 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 			info.IsExpired = time.Now().After(info.ExpiresAt)
 		}
 		results = append(results, info)
+	} else if inspectErr == nil && metadata != nil && isRefreshTokenFlow(metadata.LastLoginFlow) {
+		unbackedUserMeta = metadata
 	} else if errors.Is(inspectErr, errLegacyMetadata) {
 		rawMeta, hasMeta, metaErr := hostClient.GetSecret(ctx, p.secretKey(ctx, secretSuffixMetadata))
 		if errors.Is(metaErr, context.Canceled) || errors.Is(metaErr, context.DeadlineExceeded) {
@@ -1175,20 +1178,36 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 		if errors.Is(legacyErr, context.Canceled) || errors.Is(legacyErr, context.DeadlineExceeded) {
 			return nil, legacyErr
 		}
-		if metaErr == nil && hasMeta && legacyErr == nil {
-			if info := p.inspectLegacyRefreshTokenForListing(ctx, hostClient, rawMeta, legacyRT, hasLegacyRT); info != nil {
+		if metaErr == nil && hasMeta {
+			var info *auth.CachedTokenInfo
+			if legacyErr == nil {
+				info = p.inspectLegacyRefreshTokenForListing(ctx, hostClient, rawMeta, legacyRT, hasLegacyRT)
+			}
+			if info != nil {
 				results = append(results, info)
-			} else if p.hasAnyStoredRefreshTokenUnlocked(ctx, hostClient) {
+			} else {
 				results = append(results, &auth.CachedTokenInfo{
 					Handler:   HandlerName,
 					TokenKind: "refresh",
 					IsExpired: true,
 				})
 			}
+		} else if p.hasAnyStoredRefreshTokenUnlocked(ctx, hostClient) {
+			results = append(results, &auth.CachedTokenInfo{
+				Handler:   HandlerName,
+				TokenKind: "refresh",
+				IsExpired: true,
+			})
 		}
 	} else if errors.Is(inspectErr, context.Canceled) || errors.Is(inspectErr, context.DeadlineExceeded) {
 		return nil, fmt.Errorf("inspecting stored session: %w", inspectErr)
-	} else if errors.Is(inspectErr, errMetadataNotFound) || errors.Is(inspectErr, errCorruptMetadata) || errors.Is(inspectErr, errInconsistentSession) {
+	} else if errors.Is(inspectErr, errCorruptMetadata) || errors.Is(inspectErr, errInconsistentSession) {
+		results = append(results, &auth.CachedTokenInfo{
+			Handler:   HandlerName,
+			TokenKind: "refresh",
+			IsExpired: true,
+		})
+	} else if errors.Is(inspectErr, errMetadataNotFound) {
 		if p.hasAnyStoredRefreshTokenUnlocked(ctx, hostClient) {
 			results = append(results, &auth.CachedTokenInfo{
 				Handler:   HandlerName,
@@ -1202,6 +1221,15 @@ func (p *Plugin) ListCachedTokens(ctx context.Context, handlerName string) ([]*a
 	entries, listErr := cacheListEntriesWithPrefix(ctx, hostClient, p.tokenCachePrefix(ctx))
 	if listErr != nil {
 		return nil, fmt.Errorf("listing cached tokens: %w", listErr)
+	}
+	if unbackedUserMeta != nil && len(entries) == 0 {
+		results = append(results, &auth.CachedTokenInfo{
+			Handler:   HandlerName,
+			TokenKind: "refresh",
+			Flow:      unbackedUserMeta.LastLoginFlow,
+			SessionID: unbackedUserMeta.SessionID,
+			IsExpired: true,
+		})
 	}
 	results = append(results, entries...)
 
@@ -1410,6 +1438,9 @@ func (p *Plugin) tokenCachePrefix(ctx context.Context) string {
 // and returns a usable, session-matching access token for refresh-token-less
 // interactive or device-code sessions.
 func (p *Plugin) findUsableCachedUserToken(ctx context.Context, metadata *auth.HandlerMetadata) (*auth.Token, error) {
+	if metadata == nil || metadata.SessionID == "" {
+		return nil, ErrNotAuthenticated
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return nil, ErrNotAuthenticated
@@ -1437,6 +1468,9 @@ func (p *Plugin) findUsableCachedUserToken(ctx context.Context, metadata *auth.H
 }
 
 func (p *Plugin) hasValidCachedSessionToken(ctx context.Context, metadata *auth.HandlerMetadata) bool {
+	if metadata == nil || metadata.SessionID == "" {
+		return false
+	}
 	hostClient := p.hostClient(ctx)
 	if hostClient == nil {
 		return false
